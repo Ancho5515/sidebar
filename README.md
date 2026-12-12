@@ -1,6 +1,6 @@
 # Sidebar — Windows 内嵌侧栏与多窗格
 
-一组面向 Windows 11 x64 的 Windhawk 模组，为原版 Notepad4 和 Windows 文件资源管理器扩展界面。两个模组独立安装、启停，不需要修改宿主软件的可执行文件，也不需要另行运行独立的编辑器或文件管理器。
+一组面向 Windows 11 x64 的 Windhawk 模组，为原版 Notepad4、Windows 文件资源管理器和 mpv.net 扩展界面。各模组独立安装、启停，不需要修改宿主软件的可执行文件，也不需要另行运行独立的编辑器或文件管理器。
 
 ## 模组概览
 
@@ -8,15 +8,16 @@
 | --- | --- | --- | --- |
 | Notepad4 内嵌侧栏 | v0.3.12 | 左侧多文档标签、右侧 Markdown 实时预览 | [源码](notepad4-embedded-sidebar.wh.cpp) · [安装与使用](#notepad4-内嵌侧栏) |
 | 资源管理器多窗格 | v0.3.4 | 在原生 Explorer 中提供双窗格、四窗格及 Listary 快速切换联动 | [源码](explorer-multipane.wh.cpp) · [安装与使用](docs/explorer-multipane/README.md) · [架构](docs/explorer-multipane/架构.md) · [性能与验收](docs/explorer-multipane/性能与验收.md) |
+| mpv.net 播放列表侧栏 | v0.1.0 | 右侧内嵌播放列表，支持 F8、搜索、拖放与条目操作 | [单文件源码](mpvnet-sidebar.wh.cpp) · [安装、截图与验收](docs/mpvnet-sidebar/README.md) |
 
 ## 通用安装方式
 
 1. 安装或运行 [Windhawk](https://windhawk.net/)（安装版或便携版）。
 2. 在 Windhawk 选择「新建 Mod」，打开所需模组的 `.wh.cpp` 源码并将全文粘贴到编辑器。
-3. 核对源码顶部的 `@include` 与 `@architecture`，点击「编译 Mod」并启用。两个模组均为 `amd64`。
+3. 核对源码顶部的 `@include` 与 `@architecture`，点击「编译 Mod」并启用。三个模组均为 `amd64`。
 4. 如果 Windhawk 的全局进程排除列表为 `*`，在「设置 → 更多高级设置 → 包含的进程列表」中加入对应宿主进程。
 
-更新时，用仓库最新源码替换对应 Mod 的编辑器内容，保留自己实际需要的 `@include`，重新编译即可。两个模组可以同时启用，也可以单独使用。
+更新时，用仓库最新源码替换对应 Mod 的编辑器内容，保留自己实际需要的 `@include`，重新编译即可。各模组可以同时启用，也可以单独使用。
 
 ## Notepad4 内嵌侧栏
 
