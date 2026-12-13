@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | Notepad4 内嵌侧栏 | v0.3.12 | 左侧多文档标签、右侧 Markdown 实时预览 | [源码](notepad4-embedded-sidebar.wh.cpp) · [安装与使用](#notepad4-内嵌侧栏) |
 | 资源管理器多窗格 | v0.3.5 | 在原生 Explorer 中提供双窗格、四窗格及 Listary 快速切换联动 | [源码](explorer-multipane.wh.cpp) · [安装与使用](docs/explorer-multipane/README.md) · [架构](docs/explorer-multipane/架构.md) · [性能与验收](docs/explorer-multipane/性能与验收.md) |
-| mpv.net 播放列表侧栏 | v0.1.0 | 右侧内嵌播放列表，支持 F8、搜索、拖放与条目操作 | [单文件源码](mpvnet-sidebar.wh.cpp) · [安装、截图与验收](docs/mpvnet-sidebar/README.md) |
+| mpv.net 播放列表侧栏 | v0.2.0 | 窗口扩宽容纳右侧播放列表，支持 F8、搜索、递归添加文件夹，显示已播放条目的总时长 | [单文件源码](mpvnet-sidebar.wh.cpp) · [安装、截图与验收](docs/mpvnet-sidebar/README.md) |
 
 ## 通用安装方式
 

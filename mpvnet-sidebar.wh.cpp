@@ -2,7 +2,7 @@
 // @id              mpvnet-sidebar
 // @name            mpv.net 播放列表侧栏
 // @description     在 mpv.net 右侧内嵌可搜索的播放列表，F8 切换
-// @version         0.1.0
+// @version         0.2.0
 // @author          Ancho
 // @include         mpvnet.exe
 // @architecture    amd64
@@ -15,7 +15,8 @@
 
 启用后启动 mpv.net。按 F8 展开或收起，拖动左边缘调宽。双击播放，Delete 只移除列表条目。
 在搜索框按 Esc 清空。点击加号或将文件、文件夹拖到侧栏添加。右键可复制路径、打开所在文件夹或清空列表。
-全屏时自动隐藏。使用播放器进程内的 libmpv，无需设置 IPC 或安装脚本。
+窗口模式下为侧栏额外留宽，全屏时自动隐藏。拖到侧栏的文件夹递归添加音视频，已播放条目右侧显示总时长。
+使用播放器进程内的 libmpv，无需设置 IPC 或安装脚本。
 */
 // ==/WindhawkModReadme==
 
@@ -40,10 +41,13 @@
 #include <windowsx.h>
 #include <shlobj.h>
 #include <commdlg.h>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <utility>
 
@@ -64,7 +68,7 @@ HANDLE worker, cancel, ready;
 
 // Small ABI subset of mpv/client.h. No import library or headers to deploy.
 namespace mp {
-enum { None = 0, String = 1, Flag = 3, Int64 = 4, NodeFormat = 6, Array = 7, Map = 8 };
+enum { None = 0, String = 1, Flag = 3, Int64 = 4, Double = 5, NodeFormat = 6, Array = 7, Map = 8 };
 struct List;
 struct Node {
     union { char* str; int flag; int64_t number; List* list; };
@@ -79,6 +83,7 @@ int (*initialize)(Handle);
 Handle (*weak)(Handle, const char*);
 int (*observe)(Handle, uint64_t, const char*, int);
 int (*get)(Handle, const char*, int, void*);
+void (*release)(void*);
 void (*freeNode)(Node*);
 int (*command)(Handle, const char**);
 void (*wake)(Handle);
@@ -108,12 +113,14 @@ struct Entry {
     int64_t id;
     wstring path;
     size_t offset;
+    int seconds;
     const wchar_t* label() const { return path.c_str() + offset; }
 };
 struct Snapshot {
     vector<Entry> rows;
     int64_t current = -1;
     bool fullscreen = false;
+    int videoWidth = 0, videoHeight = 0;
 };
 enum Action { Play = 1, Add, Remove, Clear, Locate, Copy };
 struct Request { Action action; int64_t id; wstring path; };
@@ -130,18 +137,46 @@ void Queue(Action action, int64_t id = -1, wstring path = {}) {
     mp::wake(mp::client);
 }
 
-bool ReadPlaylist(Snapshot* out, int64_t wanted = -1, int* index = nullptr) {
+bool Directory(const wstring& path) {
+    if (path.empty() || path.find(L"://") != wstring::npos) return false;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// Keep metadata for live playlist IDs only. Duplicate paths can have different histories.
+struct ItemInfo { bool directory; int seconds; };
+std::unordered_map<int64_t, ItemInfo> known;
+
+int Duration(int index, int64_t id, int previous) {
+    using namespace mp;
+    double value = 0;
+    int64_t pos = -1, check = -1;
+    // Recheck the playing ID after the read, in case the file changed during the snapshot.
+    if (get(client,"duration",Double,&value) >= 0 && value > 0 && value < INT_MAX &&
+        get(client,"playlist-playing-pos",Int64,&pos) >= 0 && pos == index &&
+        get(client,("playlist/"+std::to_string(index)+"/id").c_str(),Int64,&check) >= 0 && check == id)
+        return std::max(1, int(std::lround(value)));
+    return previous;
+}
+
+bool ReadPlaylist(Snapshot* out, int64_t wanted = -1, int* index = nullptr,
+                  vector<Request>* folders = nullptr) {
     using namespace mp;
     Node root{};
     if (get(client, "playlist", NodeFormat, &root) < 0) return false;
     bool valid = root.format == Array && root.list;
     if (valid) {
-        if (out) out->rows.reserve(root.list->num);
+        std::unordered_map<int64_t, ItemInfo> next;
+        if (out) {
+            out->rows.reserve(root.list->num);
+            next.reserve(root.list->num);
+        }
         for (int i = 0; i < root.list->num; ++i) {
             Node& item = root.list->values[i];
             if (item.format != Map) continue;
             int64_t id = -1;
             const char* filename = "";
+            const char* source = nullptr;
             bool playing = false, current = false;
             for (int j = 0; j < item.list->num; ++j) {
                 auto key = item.list->keys[j];
@@ -149,6 +184,7 @@ bool ReadPlaylist(Snapshot* out, int64_t wanted = -1, int* index = nullptr) {
                 if (val.format == Int64 && !strcmp(key, "id")) id = val.number;
                 if (!out) continue;
                 if (val.format == String && !strcmp(key, "filename")) filename = val.str;
+                if (val.format == String && !strcmp(key, "playlist-path")) source = val.str;
                 if (val.format == Flag && !strcmp(key, "playing")) playing = val.flag;
                 if (val.format == Flag && !strcmp(key, "current")) current = val.flag;
             }
@@ -156,12 +192,24 @@ bool ReadPlaylist(Snapshot* out, int64_t wanted = -1, int* index = nullptr) {
             if (index && id == wanted) { *index = i; break; }
             if (out) {
                 auto path = Wide(filename);
+                auto old = known.find(id);
+                ItemInfo info = old == known.end() ? ItemInfo{Directory(path), 0} : old->second;
+                if (playing && !info.directory) info.seconds = Duration(i,id,info.seconds);
+                next.emplace(id, info);
+                if (info.directory) {
+                    // A single opened file can auto-list sibling folders. Don't scan those.
+                    if (folders && old == known.end() && !current && !playing &&
+                        (!source || Directory(Wide(source))))
+                        folders->push_back({Add, id, std::move(path)});
+                    continue;
+                }
                 auto offset = path.find_last_of(L"\\/") + 1;
                 if (offset == path.size()) offset = 0;
-                out->rows.push_back({id, std::move(path), offset});
+                out->rows.push_back({id, std::move(path), offset, info.seconds});
                 if (playing || (current && out->current == -1)) out->current = id;
             }
         }
+        if (out) known.swap(next);
     }
     freeNode(&root);
     return valid;
@@ -175,10 +223,35 @@ int Command(const char* cmd, const char* first = nullptr, const char* second = n
     return result;
 }
 
+bool ReadOption(const char* key, string& value) {
+    char* text = nullptr;
+    if (mp::get(mp::client,key,mp::String,&text) < 0) return false;
+    value = text;
+    mp::release(text);
+    return true;
+}
+
+// loadlist expands a directory immediately, even when another item is playing.
+// Limit the process-wide options to this single synchronous command.
+bool LoadFolder(const wstring& path, int index = -1) {
+    string mode, types;
+    if (!ReadOption("directory-mode",mode) || !ReadOption("directory-filter-types",types) ||
+        Command("set","directory-mode","recursive") < 0) return false;
+    bool added = false;
+    if (Command("set","directory-filter-types","video,audio") >= 0) {
+        added = Command("loadlist", Utf8(path).c_str(), index < 0 ? "append-play" : "insert-at",
+                        index < 0 ? nullptr : std::to_string(index).c_str()) >= 0;
+        Command("set","directory-filter-types",types.c_str());
+    }
+    Command("set","directory-mode",mode.c_str());
+    return added;
+}
+
 void Execute(const Request& r) {
     if (r.action == Add) {
         // mpv 0.41 uses append-play. The +play syntax requires 0.42.
-        Command("loadfile", Utf8(r.path).c_str(), "append-play");
+        if (Directory(r.path)) LoadFolder(r.path);
+        else Command("loadfile", Utf8(r.path).c_str(), "append-play");
     } else if (r.action == Clear) {
         Command("stop");
     } else {
@@ -193,9 +266,26 @@ void Execute(const Request& r) {
 void Publish() {
     Snapshot next;
     int full = 0;
-    if (!ReadPlaylist(&next)) return;
+    vector<Request> folders;
+    if (!ReadPlaylist(&next, -1, nullptr, &folders)) return;
+    for (auto& folder : folders) {
+        if (stopping) return;
+        int index = -1;
+        ReadPlaylist(nullptr, folder.id, &index);
+        if (index >= 0 && LoadFolder(folder.path, index))
+            Execute({Remove, folder.id, {}});
+    }
+    // Newly inserted files arrive in the next observed playlist change.
     mp::get(mp::client, "fullscreen", mp::Flag, &full);
     next.fullscreen = full;
+    int64_t w = 0, h = 0, rotate = 0;
+    if (mp::get(mp::client,"dwidth",mp::Int64,&w) >= 0 &&
+        mp::get(mp::client,"dheight",mp::Int64,&h) >= 0 && w > 0 && h > 0) {
+        mp::get(mp::client,"video-out-params/rotate",mp::Int64,&rotate);
+        if (rotate == 90 || rotate == 270) std::swap(w,h);
+        next.videoWidth = int(w);
+        next.videoHeight = int(h);
+    }
     std::lock_guard lock(guard);
     pending = std::move(next);
     if (!posted) posted = PostMessageW(frame, syncMsg, 0, 0);
@@ -216,7 +306,7 @@ struct Colors { COLORREF bg, line, text, muted, accent, active, hover, selection
 int D(int dip) { return MulDiv(dip, dpi, 96); }
 RECT Bounds(HWND h) { RECT r{}; GetClientRect(h, &r); return r; }
 int Top() { return D(94); }
-int Row() { return D(36); }
+int Row() { return D(26); }
 int Page() { return std::max(1, (int(Bounds(panel).bottom) - Top() - D(4)) / Row()); }
 int Limit() { return std::max(0, int(visible.size()) - Page()); }
 void Redraw() { InvalidateRect(panel, nullptr, FALSE); }
@@ -291,8 +381,59 @@ void Filter(bool locate) {
     Redraw();
 }
 
+// Keep the video-only size separate from the final client size. Repeated player
+// notifications, maximization and fullscreen restores must not add the inset twice.
+SIZE plain{}, fitted{};
+bool sizingFrame, fitting, fitPosted, synced;
+
+void FitFrame() {
+    if (!synced || fitting || sizingFrame || data.fullscreen || IsZoomed(frame) || IsIconic(frame)) return;
+    auto r = Bounds(frame);
+    RECT window{};
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetWindowRect(frame,&window) ||
+        !GetMonitorInfoW(MonitorFromWindow(frame,MONITOR_DEFAULTTONEAREST),&monitor)) return;
+    auto work = monitor.rcWork;
+    int borderX = window.right - window.left - r.right;
+    int borderY = window.bottom - window.top - r.bottom;
+    int maxW = work.right - work.left - borderX, maxH = work.bottom - work.top - borderY;
+    bool same = r.right == fitted.cx && r.bottom == fitted.cy;
+    if (!same) {
+        plain = {r.right, r.bottom};
+        fitted = {};
+    }
+    if (!expanded && !same) return;
+    if (maxW < D(416) || maxH < D(148) || plain.cx < D(220) || plain.cy < D(148)) return;
+
+    int side = expanded ? std::min(D(width),maxW-D(220)) : 0;
+    int h = std::min(int(plain.cy),maxH);
+    int w = plain.cx;
+    if (side && data.videoWidth && data.videoHeight) {
+        // mpv.net sizes its whole client to the video aspect, including on file changes.
+        int target = MulDiv(h,data.videoWidth,data.videoHeight);
+        if (target > 0 && std::abs(target-w) > 1) w = std::max(D(220),target);
+        plain.cx = w;
+    }
+    if (w > maxW-side) {
+        h = std::max(D(148),MulDiv(h,maxW-side,w));
+        w = maxW-side;
+    }
+    int outerW = w + side + borderX, outerH = h + borderY;
+    // mpv.net recenters its own video-only rectangle when loading a file.
+    // Preserve that center, or each file change shifts the window half a sidebar.
+    int x = resizing ? window.right - outerW : window.left + (r.right-w-side)/2;
+    x = std::clamp(x,int(work.left),int(work.right)-outerW);
+    int y = std::clamp(int(window.top),int(work.top),int(work.bottom)-outerH);
+    fitted = side ? SIZE{w+side,h} : SIZE{};
+    if (r.right == w+side && r.bottom == h) return;
+    fitting = true;
+    SetWindowPos(frame,nullptr,x,y,outerW,outerH,SWP_NOACTIVATE | SWP_NOZORDER);
+    fitting = false;
+}
+
 void Arrange() {
     if (!panel || IsIconic(frame)) return;
+    FitFrame();
     RECT r = Bounds(frame);
     int side = expanded && !data.fullscreen && r.right >= D(416) && r.bottom >= D(148)
              ? std::min(D(width), int(r.right) - D(220)) : 0;
@@ -368,18 +509,33 @@ void Paint(HDC dc) {
             label(query.empty()? L"拖入文件或文件夹，或点击 +" : L"按 Esc 清空搜索",small,c.muted,
                   D(8),mid,w-D(8),mid+D(24),DT_CENTER);
     }
-    int gutter = D(data.rows.size() > 999 ? 50 : 40);
+    auto measure = [&](const wchar_t* text) {
+        SelectObject(dc,small);
+        SIZE size{};
+        GetTextExtentPoint32W(dc,text,int(wcslen(text)),&size);
+        return int(size.cx);
+    };
+    int gutter = D(13) + measure(std::to_wstring(data.rows.size()).c_str());
     for (int i = scroll, y = Top(); i < int(visible.size()) && y < h; ++i, y += Row()) {
         int index = visible[i];
         auto& e = data.rows[index];
         bool playing = e.id == data.current, sel = e.id == selected;
         COLORREF fill = playing ? c.active : sel ? c.selection : c.hover;
         if (playing || sel || i == hover)
-            box(D(8),y+D(1),w-D(9),y+Row()-D(1),fill,sel ? c.accent : fill,10);
-        if (playing) box(D(9),y+D(9),D(12),y+Row()-D(9),c.accent,c.accent,3);
+            box(D(5),y+D(1),w-D(8),y+Row()-D(1),fill,sel ? c.accent : fill,7);
+        if (playing) box(D(6),y+D(6),D(9),y+Row()-D(6),c.accent,c.accent,3);
         label(std::to_wstring(index+1).c_str(),small,playing ? c.accent : c.muted,
-              D(14),y,gutter,y+Row(),DT_RIGHT);
-        label(e.label(),normal,playing ? c.accent : c.text,gutter+D(11),y,w-D(18),y+Row());
+              D(11),y,gutter,y+Row(),DT_RIGHT);
+        int right = w-D(13);
+        if (int s = e.seconds) {
+            wchar_t time[24];
+            if (s >= 3600) swprintf_s(time,L"%d:%02d:%02d",s/3600,s/60%60,s%60);
+            else swprintf_s(time,L"%02d:%02d",s/60,s%60);
+            int left = right - measure(time) - D(2);
+            label(time,small,playing ? c.accent : c.muted,left,y,right,y+Row(),DT_RIGHT);
+            right = left - D(5);
+        }
+        label(e.label(),normal,playing ? c.accent : c.text,gutter+D(6),y,right,y+Row());
     }
     auto thumb = Thumb();
     if (thumb.bottom) box(thumb.left,thumb.top,thumb.right,thumb.bottom,c.muted,c.muted,3);
@@ -714,6 +870,10 @@ bool CreatePanel() {
 LRESULT CALLBACK FrameProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, DWORD_PTR) {
     if (msg == attachMsg) return !stopping && !panel && CreatePanel();
     if (msg == detachMsg || msg == WM_DESTROY) {
+        if (msg == detachMsg && panel) {
+            expanded = false;
+            FitFrame();
+        }
         inset = 0;
         if (panel) {
             if (GetFocus() == edit || GetFocus() == panel) SetFocus(h);
@@ -731,6 +891,7 @@ LRESULT CALLBACK FrameProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, DWORD_PTR) {
             data = std::move(pending);
             posted = false;
         }
+        synced = true;
         Arrange();
         Filter(previous != data.current);
         if (debug) Wh_Log(L"playlist=%zu current=%lld",data.rows.size(),data.current);
@@ -738,6 +899,19 @@ LRESULT CALLBACK FrameProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, DWORD_PTR) {
     }
     if (msg == toggleMsg) { Toggle(); return 0; }
     if (msg == settingsMsg) { Settings(false); Arrange(); return 0; }
+    if (msg == layoutMsg) { fitPosted = false; Arrange(); return 0; }
+    if (msg == WM_ENTERSIZEMOVE) sizingFrame = true;
+    if (msg == WM_SIZING && inset && !data.fullscreen) {
+        // Let the host enforce its own keepaspect-window setting on the video area.
+        auto rect = reinterpret_cast<RECT*>(lp);
+        int side = inset;
+        if (rect->right - rect->left > side + D(220)) {
+            rect->right -= side;
+            auto result = DefSubclassProc(h,msg,wp,lp);
+            rect->right += side;
+            return result;
+        }
+    }
     if (msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED) Theme();
     if (msg == WM_MOUSEWHEEL && IsWindowVisible(panel)) {
         POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
@@ -746,9 +920,18 @@ LRESULT CALLBACK FrameProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, DWORD_PTR) {
         if (PtInRect(&r,p)) return SendMessageW(panel,msg,wp,lp);
     }
     LRESULT ret = DefSubclassProc(h,msg,wp,lp);
-    if (panel && (msg == WM_DPICHANGED || (msg == WM_SIZE && wp != SIZE_MINIMIZED))) {
+    if (msg == WM_EXITSIZEMOVE) {
+        sizingFrame = false;
+        auto r = Bounds(h);
+        if (inset && !IsZoomed(h) && !IsIconic(h) && !data.fullscreen &&
+            (r.right != fitted.cx || r.bottom != fitted.cy)) {
+            fitted = {r.right,r.bottom};
+            plain = {r.right-inset,r.bottom};
+        }
+    }
+    if (panel && (msg == WM_DPICHANGED || msg == WM_EXITSIZEMOVE || (msg == WM_SIZE && wp != SIZE_MINIMIZED))) {
         if (dpi != int(GetDpiForWindow(h))) Fonts();
-        Arrange();
+        if (!fitPosted && !fitting) fitPosted = PostMessageW(h,layoutMsg,0,0);
     }
     return ret;
 }
@@ -802,6 +985,7 @@ bool Install(HMODULE lib) {
     API(weak,create_weak_client);
     API(observe,observe_property);
     API(get,get_property);
+    API(release,free);
     API(freeNode,free_node_contents);
     API(command,command);
     API(wake,wakeup);
@@ -820,7 +1004,9 @@ void Observe() {
     using namespace mp;
     if (observe(client,1,"playlist",None) < 0 ||
         observe(client,2,"playlist-playing-pos",None) < 0 ||
-        observe(client,3,"fullscreen",None) < 0) return;
+        observe(client,3,"fullscreen",None) < 0 ||
+        observe(client,4,"duration",None) < 0 ||
+        observe(client,5,"video-out-params",None) < 0) return;
     string binding = string("F8 script-message-to ") + name(client) + " toggle";
     Command("define-section",section,binding.c_str(),"force");
     Command("enable-section",section);
