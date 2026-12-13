@@ -2,7 +2,7 @@
 // @id              explorer-multipane
 // @name            资源管理器多窗格
 // @description     在 Windows 11 资源管理器的文件列表区域内嵌独立 Shell 文件视图
-// @version         0.3.4
+// @version         0.3.5
 // @author          Ancho
 // @github          https://github.com/Ancho5515/sidebar
 // @license         MIT
@@ -491,6 +491,8 @@ LRESULT CALLBACK ListaryReplyHook(int, WPARAM, LPARAM);
 void CALLBACK ParentChangeHook(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
 
 LRESULT CALLBACK IconButtonProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    // DrawIconButton 会覆盖整个按钮，避免系统在两次绘制间先擦成浅色。
+    if (msg == WM_ERASEBKGND) return TRUE;
     if (msg == WM_MOUSEMOVE && !GetPropW(window, kHotButton)) {
         TRACKMOUSEEVENT mouse{sizeof(mouse), TME_LEAVE, window, 0};
         if (TrackMouseEvent(&mouse)) {
@@ -1253,7 +1255,7 @@ private:
     }
 
     HWND CreateIconButton(HWND parent, PCWSTR label, UINT id) {
-        HWND button = CreateControl(parent, WC_BUTTONW, label, BS_OWNERDRAW, id);
+        HWND button = CreateControl(parent, WC_BUTTONW, label, BS_OWNERDRAW | WS_CLIPSIBLINGS, id);
         if (button && SetWindowSubclass(button, IconButtonProc, kSubclassId, 0)) {
             if (tooltip_) {
                 TOOLINFOW tip{};
@@ -1580,7 +1582,7 @@ private:
             int x = static_cast<int>(rect.right) - inset - span * static_cast<int>(layoutButtons_.size());
             for (HWND button : layoutButtons_) {
                 Position(button, {x, inset, x + width, inset + height});
-                InvalidateRect(button, nullptr, FALSE);
+                if (!dragWindow_) InvalidateRect(button, nullptr, FALSE);
                 x += span;
             }
         }
@@ -1599,6 +1601,10 @@ private:
         placePane(primaryPane_, geometry_.cells[0]);
         for (unsigned i = 0; i < count_ && !Interrupted(); ++i) {
             placePane(panes_[i], geometry_.cells[i + 1]);
+        }
+        if (geometry_.visible && !Interrupted()) {
+            // 连续拖动时，控件就位后一起绘制新旧位置的待更新区域，避免图标残影。
+            RedrawWindow(tab_, &fileArea_, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
         }
     }
 

@@ -7,7 +7,7 @@
 | 模组 | 当前源码版本 | 功能定位 | 源码与文档 |
 | --- | --- | --- | --- |
 | Notepad4 内嵌侧栏 | v0.3.12 | 左侧多文档标签、右侧 Markdown 实时预览 | [源码](notepad4-embedded-sidebar.wh.cpp) · [安装与使用](#notepad4-内嵌侧栏) |
-| 资源管理器多窗格 | v0.3.4 | 在原生 Explorer 中提供双窗格、四窗格及 Listary 快速切换联动 | [源码](explorer-multipane.wh.cpp) · [安装与使用](docs/explorer-multipane/README.md) · [架构](docs/explorer-multipane/架构.md) · [性能与验收](docs/explorer-multipane/性能与验收.md) |
+| 资源管理器多窗格 | v0.3.5 | 在原生 Explorer 中提供双窗格、四窗格及 Listary 快速切换联动 | [源码](explorer-multipane.wh.cpp) · [安装与使用](docs/explorer-multipane/README.md) · [架构](docs/explorer-multipane/架构.md) · [性能与验收](docs/explorer-multipane/性能与验收.md) |
 | mpv.net 播放列表侧栏 | v0.1.0 | 右侧内嵌播放列表，支持 F8、搜索、拖放与条目操作 | [单文件源码](mpvnet-sidebar.wh.cpp) · [安装、截图与验收](docs/mpvnet-sidebar/README.md) |
 
 ## 通用安装方式
@@ -56,7 +56,9 @@
 
 ## 资源管理器多窗格
 
-**v0.3.4** · [Windhawk 单文件源码](explorer-multipane.wh.cpp)
+**v0.3.5** · [Windhawk 单文件源码](explorer-multipane.wh.cpp)
+
+v0.3.5 修复拖动分隔线和调整文件区大小时，图标按钮短暂变成白块或留下残影的问题。
 
 将多窗格直接嵌入 Windows 11 原生资源管理器的文件列表区域，而不是启动另一套文件管理器。保留原生标签页、共享左侧导航树和主窗格，附加窗格使用 Windows Shell 的 `IExplorerBrowser` 视图。
 
@@ -90,7 +92,7 @@ v0.3.4 支持 Listary 6.3.6.99 的快速切换跟随活动窗格。先在资源�
 
 ### 性能与验收
 
-模组默认单窗格按需创建附加 Shell 视图；没有后台线程或定时轮询。以下为仓库记录的 v0.2.3 短时空闲采样，非 v0.3.4 新版跑分：
+模组默认单窗格，按需创建附加 Shell 视图，没有后台线程或定时轮询。下表为 v0.2.3 的短时空闲采样，v0.3.5 未重新测量内存占用。
 
 | 场景 | Explorer 私有内存 | 相对原生 Explorer |
 | --- | ---: | ---: |
