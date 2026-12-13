@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.12
+// @version         0.3.13
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -1297,6 +1297,9 @@ LRESULT CALLBACK PanelProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT
         case WM_SIZE:
             ResizeChildren(side);
             break;
+        case WM_CTLCOLORBTN:
+            // 顶栏按钮在 WM_DRAWITEM 中绘制整个背景，避免系统先擦成浅色。
+            return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
@@ -1507,10 +1510,17 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wp, LPARAM lp, DWORD
                     PostMessageW(window, g_controlMessage, RefreshGroup, 0);
                 }
                 break;
-            case WM_SIZE:
-                if (wp != SIZE_MINIMIZED) BindStatusBar(*side);
-                else KillTimer(window, kPreviewTimer);
-                break;
+            case WM_SIZE: {
+                if (wp == SIZE_MINIMIZED) {
+                    KillTimer(window, kPreviewTimer);
+                    break;
+                }
+                BindStatusBar(*side);
+                const auto result = DefSubclassProc(window, message, wp, lp);
+                // 原版完成布局后，一次绘制侧栏、编辑区和预览中已有的更新区域。
+                if (IsWindowVisible(window)) RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+                return result;
+            }
             case WM_DESTROY:
                 NotifyClosing(*side);
                 break;
@@ -2266,6 +2276,7 @@ LRESULT CALLBACK TabList::windowProcedure(HWND window, UINT message, WPARAM w, L
 
 LRESULT CALLBACK TabList::buttonProcedure(HWND button, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
     const auto self = reinterpret_cast<TabList*>(data);
+    if (message == WM_ERASEBKGND) return TRUE;
     if (message == WM_LBUTTONDOWN) {
         const auto click = tabClick(button, l);
         if (self->continueTabClick(click)) return 0;
@@ -2275,7 +2286,6 @@ LRESULT CALLBACK TabList::buttonProcedure(HWND button, UINT message, WPARAM w, L
         if (message == WM_NCDESTROY) RemoveWindowSubclass(button, buttonProcedure, id);
         return DefSubclassProc(button, message, w, l);
     }
-    if (message == WM_ERASEBKGND) return TRUE;
     if (message == WM_MOUSEMOVE) {
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, button, 0};
         TrackMouseEvent(&track);
