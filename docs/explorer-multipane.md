@@ -4,7 +4,7 @@ Windows 11 文件资源管理器的 Windhawk 模组。分栏时，左侧使用�
 
 ## 安装
 
-1. 在 Windhawk 选择「新建 Mod」，将 [单文件源码](../../explorer-multipane.wh.cpp) 全文粘贴到编辑器。
+1. 在 Windhawk 选择「新建 Mod」，将 [单文件源码](../explorer-multipane.wh.cpp) 全文粘贴到编辑器。
 2. 选择「编译 Mod」并启用。模组目标是 `explorer.exe`，编译架构为 `amd64`。
 3. 如果 Windhawk 的全局排除规则为 `*`，检查全局包含列表是否允许 `%SystemRoot%\explorer.exe`。便携版与安装版均可使用同一源码。
 
@@ -33,7 +33,30 @@ Windows 11 文件资源管理器的 Windhawk 模组。分栏时，左侧使用�
 
 本机实测环境为 Windows 11 专业版 x64 `26300.10248`、Windhawk `1.7.3`。源码只编译原生 x64，并在运行时检查 Windows 11 客户端 Build 22621 及以上，以及当前窗口的标签和文件视图结构。其他 Build 需要独立验收。文件视图无法识别时使用原生单窗格。导航树联动依赖当前标签提供 `INameSpaceTreeControl`，服务或控件结构不可用时由 Explorer 处理树点击。
 
-新增窗格使用 Shell 提供的菜单、缩略图、选择和文件操作。不同文件夹提供程序及 Shell 扩展的能力可能不同。快速切换对接 Listary 6.3.6.99 的 Explorer 集成。各项验收覆盖情况见 [验收与性能报告](性能与验收.md)。
+新增窗格使用 Shell 提供的菜单、缩略图、选择和文件操作。不同文件夹提供程序及 Shell 扩展的能力可能不同。快速切换对接 Listary 6.3.6.99 的 Explorer 集成。
 
-- [技术架构](架构.md)
-- [MIT 许可证](LICENSE)
+原生 OLE 拖放、完整右键菜单与各类 Shell 扩展、跨显示器 DPI 及长期运行等场景尚未全面验证。Listary 兼容处理不代表其他第三方软件也能直接识别附加窗格。模组默认单窗格，按需创建附加 Shell 视图，无后台线程或定时轮询。
+
+## 许可声明
+
+MIT License
+
+Copyright (c) 2026 Ancho
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

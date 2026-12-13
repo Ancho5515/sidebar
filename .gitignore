@@ -1,0 +1,22 @@
+# Local development and test artifacts
+/.local/
+/build/
+/out/
+/dist/
+/artifacts/
+/test-results/
+/screenshots/
+/logs/
+*.log
+*.obj
+*.o
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.tmp
+/docs/**/*.png
+/docs/**/*.jpg
+/docs/**/*.jpeg
+/docs/**/*.webp
+/docs/**/*.csv
