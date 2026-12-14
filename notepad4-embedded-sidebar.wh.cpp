@@ -2,11 +2,11 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.15
+// @version         0.3.16
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
-// @compilerOptions -lcomctl32 -lgdi32 -luxtheme -ladvapi32 -ldwmapi -ld2d1 -ldwrite -licu -lgdiplus -lole32 -luuid
+// @compilerOptions -lcomctl32 -lgdi32 -luxtheme -ladvapi32 -ldwmapi -ld2d1 -ldwrite -licu -lgdiplus -lole32 -luuid -lshell32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -25,6 +25,7 @@
 - 拖动左栏右缘调整宽度，点击箭头收起或展开。左栏顶部的「完整路径」会让长路径自动换行。
 - 打开 `.md` 文件后，点击菜单栏最右侧的「Markdown 预览」。右栏会随未保存的正文更新，支持表格、代码块、Mermaid 流程图和基础时序图。拖动正文与预览之间的分隔线可调整预览宽度。
 - 在右侧 Markdown 预览中选中文字后，按 Ctrl+C 或 Ctrl+Insert 复制渲染后的内容；Ctrl+A 全选预览文字，也可使用右键菜单。预览仍为只读。
+- 按住 Ctrl 点击预览中的 HTTP/HTTPS 网页链接或 mailto 邮件链接，使用 Windows 默认应用打开；普通点击仍可选择文字。其他协议暂不打开。
 - 在 Windhawk 停用 Mod 后，编辑区恢复原版布局，隐藏的文档窗口恢复显示。
 
 ## 兼容性
@@ -142,7 +143,7 @@ private:
     };
     struct Result {
         std::uint64_t revision;
-        std::string rtf;
+        RenderedMarkdown rendered;
     };
 
     static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data);
@@ -150,7 +151,9 @@ private:
     void resizeContent();
     void applyTextColors();
     void showStatus(const wchar_t* status);
+    bool openLink(LONG first, LONG last);
 
+    std::vector<std::wstring> displayedLinks_;
     HWND host_{}, window_{}, content_{};
     HMODULE richEdit_{};
     UINT readyMessage_{}, dpi_ = 96;
@@ -2514,6 +2517,7 @@ LRESULT TabList::message(UINT message, WPARAM w, LPARAM l) {
 #include <ole2.h>
 #include <richedit.h>
 #include <richole.h>
+#include <shellapi.h>
 #include <uxtheme.h>
 #include <wrl/client.h>
 
@@ -2642,6 +2646,7 @@ bool MarkdownPreview::create(HWND host, int id, UINT readyMessage, WPARAM readyC
     readyCommand_ = readyCommand;
     SendMessageW(content_, EM_SETUNDOLIMIT, 0, 0);
     SendMessageW(content_, EM_AUTOURLDETECT, FALSE, 0);
+    SendMessageW(content_, EM_SETEVENTMASK, 0, SendMessageW(content_, EM_GETEVENTMASK, 0, 0) | ENM_LINK);
     SendMessageW(content_, EM_EXLIMITTEXT, 0, markdownByteLimit + 6000);
     applyTextColors();
     return true;
@@ -2656,6 +2661,7 @@ void MarkdownPreview::close() {
     invalidate();
     if (auto window = std::exchange(window_, nullptr)) DestroyWindow(window);
     content_ = nullptr;
+    displayedLinks_.clear();
     if (auto library = std::exchange(richEdit_, nullptr)) FreeLibrary(library);
     displayed_ = false;
 }
@@ -2743,15 +2749,15 @@ void MarkdownPreview::run(std::stop_token stop) {
             if (!available_.wait(guard, stop, [&] { return pending_.has_value(); })) return;
             next = std::exchange(pending_, std::nullopt);
         }
-        std::string rtf;
+        RenderedMarkdown rendered;
         try {
-            rtf = renderMarkdown(next->text, next->widthDip, next->appearance).rtf;
+            rendered = renderMarkdown(next->text, next->widthDip, next->appearance);
         } catch (const std::exception&) {
             // 预览失败由正文旁的状态文字反馈。
         }
         {
             std::scoped_lock guard(lock_);
-            ready_ = Result{next->revision, std::move(rtf)};
+            ready_ = Result{next->revision, std::move(rendered)};
         }
         PostMessageW(host_, readyMessage_, readyCommand_, 0);
     }
@@ -2764,17 +2770,19 @@ void MarkdownPreview::showResult() {
         result = std::exchange(ready_, std::nullopt);
     }
     if (!displayed_ || !content_ || !result || result->revision != revision_) return;
-    if (result->rtf.empty()) return showStatus(L"当前文档超出 Markdown 排版上限。");
+    if (result->rendered.rtf.empty()) return showStatus(L"当前文档超出 Markdown 排版上限。");
 
     POINT scroll{};
     SendMessageW(content_, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
     SendMessageW(content_, WM_SETREDRAW, FALSE, 0);
-    std::string_view input(result->rtf);
+    displayedLinks_.clear();
+    std::string_view input(result->rendered.rtf);
     EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&input), 0, streamRtf};
     SendMessageW(content_, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
     if (stream.dwError) {
         showStatus(L"无法显示 Markdown 预览。");
     } else {
+        displayedLinks_ = std::move(result->rendered.links);
         // 导入 RTF 会重置 Msftedit 的缩放。按当前屏幕 DPI 重新应用后再恢复滚动位置。
         SendMessageW(content_, EM_SETZOOM, dpi_, GetDpiForSystem());
         SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
@@ -2784,10 +2792,51 @@ void MarkdownPreview::showResult() {
 }
 
 void MarkdownPreview::showStatus(const wchar_t* status) {
+    displayedLinks_.clear();
     SetWindowTextW(content_, L"");
     applyTextColors();
     SetWindowTextW(content_, status);
     SendMessageW(content_, EM_SETZOOM, dpi_, GetDpiForSystem());
+}
+
+bool MarkdownPreview::openLink(LONG first, LONG last) {
+    if (!displayed_ || !content_ || displayedLinks_.empty() || first < 0 || last <= first) return false;
+    // EN_LINK 的范围指向 RTF 隐藏链接指令，而不是可见的链接标题。
+    // 只读取固定长度的内部索引，不改变用户选区。
+    wchar_t buffer[128]{};
+    TEXTRANGEW range{{first, first + std::min<LONG>(last - first, 127)}, buffer};
+    const auto count = SendMessageW(content_, EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    if (count <= 0 || count >= 128) return false;
+    std::wstring_view token(buffer, static_cast<std::size_t>(count));
+    constexpr std::wstring_view instruction = L"HYPERLINK ";
+    while (!token.empty() && token.front() == L' ') token.remove_prefix(1);
+    if (token.starts_with(instruction)) token.remove_prefix(instruction.size());
+    if (!token.empty() && token.front() == L'"') token.remove_prefix(1);
+    if (!token.starts_with(markdownLinkPrefix)) return false;
+    token.remove_prefix(markdownLinkPrefix.size());
+    std::size_t index = 0, digits = 0;
+    for (const auto c : token) {
+        if (c == L'"') break;
+        if (c < L'0' || c > L'9' || ++digits > 9) return false;
+        index = index * 10 + static_cast<std::size_t>(c - L'0');
+    }
+    if (!digits || index >= displayedLinks_.size()) return false;
+    // 只允许网页和邮件链接。文档不能借 ShellExecute 直接启动程序或任意自定义协议。
+    const auto target = displayedLinks_[index];
+    if (target.empty() || std::any_of(target.begin(), target.end(), [](wchar_t c) { return c < 32 || c == 127; })) return false;
+    const std::wstring_view url(target);
+    const auto hasScheme = [&](std::wstring_view scheme) {
+        return url.size() > scheme.size() &&
+               CompareStringOrdinal(url.data(), static_cast<int>(scheme.size()), scheme.data(),
+                                    static_cast<int>(scheme.size()), TRUE) == CSTR_EQUAL;
+    };
+    if (!hasScheme(L"http://") && !hasScheme(L"https://") && !hasScheme(L"mailto:")) {
+        MessageBeep(MB_ICONWARNING);
+        return false;
+    }
+    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(host_, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    if (result <= 32) MessageBeep(MB_ICONWARNING);
+    return result > 32;
 }
 
 void MarkdownPreview::applyTextColors() {
@@ -2817,6 +2866,18 @@ void MarkdownPreview::resizeContent() {
 LRESULT CALLBACK MarkdownPreview::procedure(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     auto& self = *reinterpret_cast<MarkdownPreview*>(data);
     switch (message) {
+        case WM_NOTIFY: {
+            const auto* notification = reinterpret_cast<const NMHDR*>(lp);
+            if (notification && notification->hwndFrom == self.content_ && notification->code == EN_LINK) {
+                const auto* link = reinterpret_cast<const ENLINK*>(lp);
+                if (link->msg == WM_LBUTTONUP && (link->wParam & MK_CONTROL) &&
+                    !(link->wParam & MK_SHIFT) && !(GetKeyState(VK_MENU) & 0x8000)) {
+                    self.openLink(link->chrg.cpMin, link->chrg.cpMax);
+                }
+                return 0; // 保留 RichEdit 原生鼠标选择及释放捕获行为。
+            }
+            break;
+        }
         case WM_SIZE:
             self.resizeContent();
             return 0;
