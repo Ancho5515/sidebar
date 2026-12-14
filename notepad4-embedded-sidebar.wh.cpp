@@ -2,11 +2,11 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.16
+// @version         0.3.17
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
-// @compilerOptions -lcomctl32 -lgdi32 -luxtheme -ladvapi32 -ldwmapi -ld2d1 -ldwrite -licu -lgdiplus -lole32 -luuid -lshell32
+// @compilerOptions -lcomctl32 -lgdi32 -luxtheme -ladvapi32 -ldwmapi -ld2d1 -ldwrite -licu -lgdiplus -lole32 -luuid -lshell32 -loleaut32 -lshlwapi
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -25,7 +25,7 @@
 - 拖动左栏右缘调整宽度，点击箭头收起或展开。左栏顶部的「完整路径」会让长路径自动换行。
 - 打开 `.md` 文件后，点击菜单栏最右侧的「Markdown 预览」。右栏会随未保存的正文更新，支持表格、代码块、Mermaid 流程图和基础时序图。拖动正文与预览之间的分隔线可调整预览宽度。
 - 在右侧 Markdown 预览中选中文字后，按 Ctrl+C 或 Ctrl+Insert 复制渲染后的内容；Ctrl+A 全选预览文字，也可使用右键菜单。预览仍为只读。
-- 按住 Ctrl 点击预览中的 HTTP/HTTPS 网页链接或 mailto 邮件链接，使用 Windows 默认应用打开；普通点击仍可选择文字。其他协议暂不打开。
+- 按住 Ctrl 点击预览中的链接：文档内标题锚点滚动定位，文件或目录路径通过资源管理器定位（相对路径以当前 Markdown 文件目录为准），HTTP/HTTPS 网页及 mailto 邮件链接使用系统默认应用打开。普通点击仍可选择文字。
 - 在 Windhawk 停用 Mod 后，编辑区恢复原版布局，隐藏的文档窗口恢复显示。
 
 ## 兼容性
@@ -152,7 +152,10 @@ private:
     void applyTextColors();
     void showStatus(const wchar_t* status);
     bool openLink(LONG first, LONG last);
+    bool jumpToHeading(std::wstring_view anchor);
+    bool revealPath(std::wstring_view target);
 
+    std::vector<std::wstring> displayedHeadings_;
     std::vector<std::wstring> displayedLinks_;
     HWND host_{}, window_{}, content_{};
     HMODULE richEdit_{};
@@ -2518,6 +2521,10 @@ LRESULT TabList::message(UINT message, WPARAM w, LPARAM l) {
 #include <richedit.h>
 #include <richole.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <tom.h>
+#include <oleauto.h>
 #include <uxtheme.h>
 #include <wrl/client.h>
 
@@ -2533,6 +2540,59 @@ namespace {
 constexpr UINT_PTR previewSubclass = 1;
 constexpr UINT_PTR previewContentSubclass = 1;
 constexpr UINT sciGetLength = 2006;
+
+// 与 Markdown 渲染器使用同一标题规范化规则。
+std::wstring headingId(std::wstring_view title);
+
+Microsoft::WRL::ComPtr<ITextDocument> previewTextDocument(HWND content) {
+    Microsoft::WRL::ComPtr<IRichEditOle> ole;
+    Microsoft::WRL::ComPtr<ITextDocument> document;
+    if (SendMessageW(content, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(ole.GetAddressOf())) && ole) {
+        ole.As(&document);
+    }
+    return document;
+}
+
+std::wstring percentDecoded(std::wstring_view value) {
+    // 只解码有效的 UTF-8 百分号序列，保留原始 Unicode 和无效转义。
+    std::wstring decoded;
+    auto hex = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < value.size();) {
+        const auto begin = i;
+        std::string bytes;
+        while (i + 2 < value.size() && value[i] == L'%' && hex(value[i+1]) >= 0 && hex(value[i+2]) >= 0) {
+            bytes += static_cast<char>(hex(value[i+1]) * 16 + hex(value[i+2]));
+            i += 3;
+        }
+        if (bytes.empty()) {
+            decoded += value[i++];
+            continue;
+        }
+        const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+        if (!size) decoded += value.substr(begin, i - begin);
+        else {
+            std::wstring units(size, L'\0');
+            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), units.data(), size);
+            decoded += units;
+        }
+    }
+    return decoded;
+}
+
+bool safeLinkText(std::wstring_view text) {
+    return !text.empty() && std::none_of(text.begin(), text.end(), [](wchar_t c) { return c < 32 || c == 127; });
+}
+
+bool linkStartsWith(std::wstring_view text, std::wstring_view prefix) {
+    return text.size() >= prefix.size() &&
+        CompareStringOrdinal(text.data(), static_cast<int>(prefix.size()), prefix.data(),
+                             static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+}
 
 LRESULT CALLBACK previewContentProcedure(HWND window, UINT message, WPARAM wp, LPARAM lp,
                                          UINT_PTR id, DWORD_PTR) {
@@ -2647,6 +2707,7 @@ bool MarkdownPreview::create(HWND host, int id, UINT readyMessage, WPARAM readyC
     SendMessageW(content_, EM_SETUNDOLIMIT, 0, 0);
     SendMessageW(content_, EM_AUTOURLDETECT, FALSE, 0);
     SendMessageW(content_, EM_SETEVENTMASK, 0, SendMessageW(content_, EM_GETEVENTMASK, 0, 0) | ENM_LINK);
+    SendMessageW(content_, EM_SETEDITSTYLE, SES_NOFOCUSLINKNOTIFY, SES_NOFOCUSLINKNOTIFY);
     SendMessageW(content_, EM_EXLIMITTEXT, 0, markdownByteLimit + 6000);
     applyTextColors();
     return true;
@@ -2662,6 +2723,7 @@ void MarkdownPreview::close() {
     if (auto window = std::exchange(window_, nullptr)) DestroyWindow(window);
     content_ = nullptr;
     displayedLinks_.clear();
+    displayedHeadings_.clear();
     if (auto library = std::exchange(richEdit_, nullptr)) FreeLibrary(library);
     displayed_ = false;
 }
@@ -2776,6 +2838,7 @@ void MarkdownPreview::showResult() {
     SendMessageW(content_, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
     SendMessageW(content_, WM_SETREDRAW, FALSE, 0);
     displayedLinks_.clear();
+    displayedHeadings_.clear();
     std::string_view input(result->rendered.rtf);
     EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&input), 0, streamRtf};
     SendMessageW(content_, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
@@ -2783,6 +2846,7 @@ void MarkdownPreview::showResult() {
         showStatus(L"无法显示 Markdown 预览。");
     } else {
         displayedLinks_ = std::move(result->rendered.links);
+        displayedHeadings_ = std::move(result->rendered.headings);
         // 导入 RTF 会重置 Msftedit 的缩放。按当前屏幕 DPI 重新应用后再恢复滚动位置。
         SendMessageW(content_, EM_SETZOOM, dpi_, GetDpiForSystem());
         SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
@@ -2793,50 +2857,189 @@ void MarkdownPreview::showResult() {
 
 void MarkdownPreview::showStatus(const wchar_t* status) {
     displayedLinks_.clear();
+    displayedHeadings_.clear();
     SetWindowTextW(content_, L"");
     applyTextColors();
     SetWindowTextW(content_, status);
     SendMessageW(content_, EM_SETZOOM, dpi_, GetDpiForSystem());
 }
 
+bool MarkdownPreview::jumpToHeading(std::wstring_view anchor) {
+    const auto decoded = percentDecoded(anchor);
+    if (!safeLinkText(decoded) && !decoded.empty()) return false;
+    const auto wanted = headingId(decoded);
+    const auto found = std::find(displayedHeadings_.begin(), displayedHeadings_.end(), wanted);
+    if (!decoded.empty() && found == displayedHeadings_.end()) return false;
+    if (decoded.empty()) {
+        SendMessageW(content_, EM_SETSEL, 0, 0);
+        SendMessageW(content_, EM_SCROLLCARET, 0, 0);
+        POINT top{};
+        SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&top));
+        return true;
+    }
+    // 以真正的段落范围定位，不依赖换行后的视觉行号或正文字符偏移。
+    const auto document = previewTextDocument(content_);
+    if (!document) return false;
+    Microsoft::WRL::ComPtr<ITextRange> range;
+    if (FAILED(document->Range(0, 0, range.GetAddressOf())) || !range) return false;
+    std::vector<LONG> styled, matching;
+    std::size_t next = 0;
+    LONG first = 0;
+    for (unsigned i = 0; i < 16000; ++i) {
+        if (FAILED(range->SetRange(first, first)) || FAILED(range->Expand(tomParagraph, nullptr))) break;
+        LONG end = 0, begin = 0;
+        if (FAILED(range->GetEnd(&end)) || FAILED(range->GetStart(&begin)) || end <= first) break;
+        Microsoft::WRL::ComPtr<ITextPara> para;
+        LONG style = 0;
+        const bool isHeading = SUCCEEDED(range->GetPara(para.GetAddressOf())) && para &&
+            SUCCEEDED(para->GetStyle(&style)) &&
+            ((style <= tomStyleHeading1 && style >= tomStyleHeading9) || (style >= 1 && style <= 6));
+        if (isHeading) styled.push_back(begin);
+        // 某些 RichEdit 版本不会保留自定义样式；以标题文本顺序作为兼容回退。
+        if (next < displayedHeadings_.size()) {
+            Microsoft::WRL::ComPtr<ITextRange2> range2;
+            BSTR text = nullptr;
+            HRESULT hr = E_FAIL;
+            if (SUCCEEDED(range.As(&range2)) && range2) hr = range2->GetText2(tomNoHidden, &text);
+            if (FAILED(hr)) {
+                if (text) SysFreeString(text);
+                text = nullptr;
+                hr = range->GetText(&text);
+            }
+            if (SUCCEEDED(hr) && text) {
+                std::wstring_view title(text, SysStringLen(text));
+                while (!title.empty() && (title.back() == L'\r' || title.back() == L'\n')) title.remove_suffix(1);
+                const auto slug = headingId(title);
+                const auto& id = displayedHeadings_[next];
+                const bool numbered = id.size() > slug.size() + 1 && id.starts_with(slug) && id[slug.size()] == L'-' &&
+                    std::all_of(id.begin() + slug.size() + 1, id.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+                if (slug == id || numbered) {
+                    matching.push_back(begin);
+                    ++next;
+                }
+            }
+            if (text) SysFreeString(text);
+        }
+        first = end;
+    }
+    const auto index = static_cast<std::size_t>(found - displayedHeadings_.begin());
+    LONG position = -1;
+    if (styled.size() == displayedHeadings_.size()) position = styled[index];
+    else if (matching.size() == displayedHeadings_.size()) position = matching[index];
+    if (position < 0) return false;
+    SendMessageW(content_, EM_SETSEL, position, position);
+    SendMessageW(content_, EM_SCROLLCARET, 0, 0);
+    // 将目标标题尽量置于预览顶部，而不仅是滚动到刚好可见。
+    POINT location{}, scroll{};
+    SendMessageW(content_, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&location), position);
+    SendMessageW(content_, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    scroll.y = std::max<LONG>(0, scroll.y + location.y);
+    SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    return true;
+}
+
+bool MarkdownPreview::revealPath(std::wstring_view target) {
+    std::wstring path;
+    if (linkStartsWith(target, L"file:")) {
+        DWORD size = 32768;
+        path.resize(size);
+        if (FAILED(PathCreateFromUrlW(std::wstring(target).c_str(), path.data(), &size, 0))) return false;
+        path.resize(wcslen(path.c_str()));
+    } else {
+        path = percentDecoded(target);
+    }
+    if (!safeLinkText(path)) return false;
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    // 只接受普通文件系统路径，不允许设备路径、Shell 命名空间或 ADS。
+    if (path.starts_with(L"\\\\.\\") || path.starts_with(L"\\\\?\\") || path.starts_with(L"\\??\\")) return false;
+    const auto colon = path.find(L':');
+    if (colon != path.npos && (!drivePath(path) || colon != 1 || path.find(L':', 2) != path.npos)) return false;
+    if (path.find_first_of(L"<>\"|?*") != path.npos) return false;
+    if (!drivePath(path) && !path.starts_with(L"\\\\")) {
+        // 原版 Notepad4 的隐藏文件名控件存储当前文件的完整路径。
+        const HWND filename = GetDlgItem(host_, kFileNameId);
+        if (!filename) return false;
+        auto documentPath = WindowCaption(filename);
+        if (!drivePath(documentPath) && !documentPath.starts_with(L"\\\\")) return false;
+        const auto separator = documentPath.find_last_of(L"\\/");
+        if (separator == documentPath.npos) return false;
+        if (path.starts_with(L"\\")) {
+            if (!drivePath(documentPath)) return false;
+            path = documentPath.substr(0, 2) + path;
+        } else {
+            path = documentPath.substr(0, separator + 1) + path;
+        }
+    }
+    const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (!needed || needed > 32768) return false;
+    std::wstring absolute(needed, L'\0');
+    const DWORD written = GetFullPathNameW(path.c_str(), needed, absolute.data(), nullptr);
+    if (!written || written >= needed) return false;
+    absolute.resize(written);
+    const DWORD attributes = GetFileAttributesW(absolute.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return false;
+    // 文件只在 Explorer 中选中，不执行；目录直接在 Explorer 中打开。
+    PIDLIST_ABSOLUTE item = nullptr;
+    if (FAILED(SHParseDisplayName(absolute.c_str(), nullptr, &item, 0, nullptr)) || !item) return false;
+    HRESULT result;
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+        result = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+    } else {
+        PIDLIST_ABSOLUTE parent = ILCloneFull(item);
+        const auto child = ILFindLastID(item);
+        result = parent && child && ILRemoveLastID(parent) ?
+            SHOpenFolderAndSelectItems(parent, 1, &child, 0) : E_FAIL;
+        if (parent) CoTaskMemFree(parent);
+    }
+    CoTaskMemFree(item);
+    return SUCCEEDED(result);
+}
+
 bool MarkdownPreview::openLink(LONG first, LONG last) {
     if (!displayed_ || !content_ || displayedLinks_.empty() || first < 0 || last <= first) return false;
-    // EN_LINK 的范围指向 RTF 隐藏链接指令，而不是可见的链接标题。
-    // 只读取固定长度的内部索引，不改变用户选区。
-    wchar_t buffer[128]{};
-    TEXTRANGEW range{{first, first + std::min<LONG>(last - first, 127)}, buffer};
-    const auto count = SendMessageW(content_, EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
-    if (count <= 0 || count >= 128) return false;
-    std::wstring_view token(buffer, static_cast<std::size_t>(count));
-    constexpr std::wstring_view instruction = L"HYPERLINK ";
-    while (!token.empty() && token.front() == L' ') token.remove_prefix(1);
-    if (token.starts_with(instruction)) token.remove_prefix(instruction.size());
-    if (!token.empty() && token.front() == L'"') token.remove_prefix(1);
-    if (!token.starts_with(markdownLinkPrefix)) return false;
-    token.remove_prefix(markdownLinkPrefix.size());
+    // 优先使用 RichEdit 官方 TOM URL 接口，避免依赖隐藏指令的具体范围格式。
+    std::wstring token;
+    if (const auto document = previewTextDocument(content_)) {
+        Microsoft::WRL::ComPtr<ITextRange> range;
+        Microsoft::WRL::ComPtr<ITextRange2> range2;
+        if (SUCCEEDED(document->Range(first, last, range.GetAddressOf())) && range &&
+            SUCCEEDED(range.As(&range2)) && range2) {
+            BSTR url = nullptr;
+            if (SUCCEEDED(range2->GetURL(&url)) && url) token.assign(url, SysStringLen(url));
+            if (url) SysFreeString(url);
+        }
+    }
+    if (token.find(markdownLinkPrefix) == token.npos) {
+        // 较旧的 RichEdit 回退：允许 EN_LINK 范围同时包含指令和可见链接名。
+        wchar_t buffer[128]{};
+        TEXTRANGEW range{{first, first + std::min<LONG>(last - first, 127)}, buffer};
+        const auto count = SendMessageW(content_, EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+        if (count <= 0 || count >= 128) return false;
+        token.assign(buffer, static_cast<std::size_t>(count));
+    }
+    const auto offset = token.find(markdownLinkPrefix);
+    if (offset == token.npos) return false;
+    std::wstring_view number(token);
+    number.remove_prefix(offset + markdownLinkPrefix.size());
     std::size_t index = 0, digits = 0;
-    for (const auto c : token) {
+    for (const auto c : number) {
         if (c == L'"') break;
         if (c < L'0' || c > L'9' || ++digits > 9) return false;
         index = index * 10 + static_cast<std::size_t>(c - L'0');
     }
     if (!digits || index >= displayedLinks_.size()) return false;
-    // 只允许网页和邮件链接。文档不能借 ShellExecute 直接启动程序或任意自定义协议。
     const auto target = displayedLinks_[index];
-    if (target.empty() || std::any_of(target.begin(), target.end(), [](wchar_t c) { return c < 32 || c == 127; })) return false;
-    const std::wstring_view url(target);
-    const auto hasScheme = [&](std::wstring_view scheme) {
-        return url.size() > scheme.size() &&
-               CompareStringOrdinal(url.data(), static_cast<int>(scheme.size()), scheme.data(),
-                                    static_cast<int>(scheme.size()), TRUE) == CSTR_EQUAL;
-    };
-    if (!hasScheme(L"http://") && !hasScheme(L"https://") && !hasScheme(L"mailto:")) {
-        MessageBeep(MB_ICONWARNING);
-        return false;
+    if (!safeLinkText(target)) return false;
+    bool opened = false;
+    if (target.starts_with(L"#")) {
+        opened = jumpToHeading(std::wstring_view(target).substr(1));
+    } else if (linkStartsWith(target, L"http://") || linkStartsWith(target, L"https://") || linkStartsWith(target, L"mailto:")) {
+        opened = reinterpret_cast<INT_PTR>(ShellExecuteW(host_, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+    } else {
+        opened = revealPath(target);
     }
-    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(host_, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-    if (result <= 32) MessageBeep(MB_ICONWARNING);
-    return result > 32;
+    if (!opened) MessageBeep(MB_ICONWARNING);
+    return opened;
 }
 
 void MarkdownPreview::applyTextColors() {
