@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.18
+// @version         0.3.19
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -2548,7 +2548,10 @@ Microsoft::WRL::ComPtr<ITextDocument> previewTextDocument(HWND content) {
     Microsoft::WRL::ComPtr<IRichEditOle> ole;
     Microsoft::WRL::ComPtr<ITextDocument> document;
     if (SendMessageW(content, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(ole.GetAddressOf())) && ole) {
-        ole.As(&document);
+        // Microsoft TOM IID_ITextDocument；旧版 MinGW 的 tom.h 缺少 __mingw_uuidof 特化。
+        constexpr IID textDocumentIid{0x8CC497C0, 0xA1DF, 0x11CE,
+                                      {0x80, 0x98, 0x00, 0xAA, 0x00, 0x47, 0xBE, 0x5D}};
+        ole->QueryInterface(textDocumentIid, reinterpret_cast<void**>(document.GetAddressOf()));
     }
     return document;
 }
