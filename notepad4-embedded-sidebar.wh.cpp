@@ -2886,30 +2886,33 @@ bool MarkdownPreview::jumpToHeading(std::wstring_view anchor) {
     std::size_t next = 0;
     LONG first = 0;
     for (unsigned i = 0; i < 16000; ++i) {
-        if (FAILED(range->SetRange(first, first)) || FAILED(range->Expand(tomParagraph, nullptr))) break;
+        LONG expanded = 0;
+        if (FAILED(range->SetRange(first, first)) || FAILED(range->Expand(tomParagraph, &expanded))) break;
         LONG end = 0, begin = 0;
         if (FAILED(range->GetEnd(&end)) || FAILED(range->GetStart(&begin)) || end <= first) break;
         Microsoft::WRL::ComPtr<ITextPara> para;
         LONG style = 0;
         const bool isHeading = SUCCEEDED(range->GetPara(para.GetAddressOf())) && para &&
             SUCCEEDED(para->GetStyle(&style)) &&
-            ((style <= tomStyleHeading1 && style >= tomStyleHeading9) || (style >= 1 && style <= 6));
+            ((style <= -2 && style >= -10) || (style >= 1 && style <= 6)); // TOM Heading 1..9 = -2..-10
         if (isHeading) styled.push_back(begin);
         // 某些 RichEdit 版本不会保留自定义样式；以标题文本顺序作为兼容回退。
         if (next < displayedHeadings_.size()) {
-            Microsoft::WRL::ComPtr<ITextRange2> range2;
             BSTR text = nullptr;
-            HRESULT hr = E_FAIL;
-            if (SUCCEEDED(range.As(&range2)) && range2) hr = range2->GetText2(tomNoHidden, &text);
-            if (FAILED(hr)) {
-                if (text) SysFreeString(text);
-                text = nullptr;
-                hr = range->GetText(&text);
-            }
+            const HRESULT hr = range->GetText(&text);
             if (SUCCEEDED(hr) && text) {
                 std::wstring_view title(text, SysStringLen(text));
                 while (!title.empty() && (title.back() == L'\r' || title.back() == L'\n')) title.remove_suffix(1);
-                const auto slug = headingId(title);
+                std::wstring visible(title);
+                // TOM 1 的 GetText 可能包含 RTF 超链接隐藏指令，先移除内部链接地址。
+                for (auto link = visible.find(L"HYPERLINK "); link != visible.npos; link = visible.find(L"HYPERLINK ", link)) {
+                    auto address = visible.find(markdownLinkPrefix, link);
+                    if (address == visible.npos || address - link > 16) { link += 10; continue; }
+                    auto quote = visible.find(L'"', address + markdownLinkPrefix.size());
+                    if (quote == visible.npos) break;
+                    visible.erase(link, quote - link + 1);
+                }
+                const auto slug = headingId(visible);
                 const auto& id = displayedHeadings_[next];
                 const bool numbered = id.size() > slug.size() + 1 && id.starts_with(slug) && id[slug.size()] == L'-' &&
                     std::all_of(id.begin() + slug.size() + 1, id.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
@@ -2986,7 +2989,7 @@ bool MarkdownPreview::revealPath(std::wstring_view target) {
         result = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
     } else {
         PIDLIST_ABSOLUTE parent = ILCloneFull(item);
-        const auto child = ILFindLastID(item);
+        PCUITEMID_CHILD child = ILFindLastID(item);
         result = parent && child && ILRemoveLastID(parent) ?
             SHOpenFolderAndSelectItems(parent, 1, &child, 0) : E_FAIL;
         if (parent) CoTaskMemFree(parent);
@@ -2997,16 +3000,14 @@ bool MarkdownPreview::revealPath(std::wstring_view target) {
 
 bool MarkdownPreview::openLink(LONG first, LONG last) {
     if (!displayed_ || !content_ || displayedLinks_.empty() || first < 0 || last <= first) return false;
-    // 优先使用 RichEdit 官方 TOM URL 接口，避免依赖隐藏指令的具体范围格式。
+    // TOM 1 是 Windhawk MinGW 头文件支持的接口；先读取实际链接范围，再回退至 RichEdit 消息。
     std::wstring token;
     if (const auto document = previewTextDocument(content_)) {
         Microsoft::WRL::ComPtr<ITextRange> range;
-        Microsoft::WRL::ComPtr<ITextRange2> range2;
-        if (SUCCEEDED(document->Range(first, last, range.GetAddressOf())) && range &&
-            SUCCEEDED(range.As(&range2)) && range2) {
-            BSTR url = nullptr;
-            if (SUCCEEDED(range2->GetURL(&url)) && url) token.assign(url, SysStringLen(url));
-            if (url) SysFreeString(url);
+        if (SUCCEEDED(document->Range(first, std::min<LONG>(last, first + 127), range.GetAddressOf())) && range) {
+            BSTR text = nullptr;
+            if (SUCCEEDED(range->GetText(&text)) && text) token.assign(text, SysStringLen(text));
+            if (text) SysFreeString(text);
         }
     }
     if (token.find(markdownLinkPrefix) == token.npos) {
