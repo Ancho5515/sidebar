@@ -18,6 +18,18 @@
 
 更新时替换对应 Mod 的源码并重新编译，保留实际需要的宿主路径设置。版本以源码顶部的 `@version` 为准；详细功能、设置及兼容性见各 Mod 说明。
 
+### 一键更新便携版
+
+首次安装后，在仓库的 `master` 分支用 64 位 PowerShell 7.3 或更高版本运行 [更新脚本](Update-Sidebar.ps1)。
+
+```powershell
+.\Update-Sidebar.ps1
+```
+
+脚本自动定位正在运行的 Windhawk 便携版，快进到 `origin/master`，默认检查仓库内全部 Mod。只重新编译有变化的本地 Mod（`local@`），旧版源码、配置和 DLL 备份至 Windhawk 的 `AppData\Backups`。更新保留启停状态、宿主路径和设置。热重载可能重置临时分栏，请先保存需要的工作区。
+
+只更新一个 Mod 时加 `-Mod explorer-multipane`。Windhawk 未运行时可用 `-WindhawkPath 'D:\Windhawk-Portable'` 指定便携版目录。
+
 ## 仓库维护
 
 每个 Mod 对应一个根目录单文件源码和一份 `docs/` 下的说明文档。维护规则见 [AGENTS.md](AGENTS.md)。
