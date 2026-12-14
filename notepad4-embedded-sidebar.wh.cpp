@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.14
+// @version         0.3.15
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -24,6 +24,7 @@
 - 点击主窗口右上角的「×」可依次关闭当前标签组。遇到未保存的修改时，选择「取消」会停止本次批量关闭。
 - 拖动左栏右缘调整宽度，点击箭头收起或展开。左栏顶部的「完整路径」会让长路径自动换行。
 - 打开 `.md` 文件后，点击菜单栏最右侧的「Markdown 预览」。右栏会随未保存的正文更新，支持表格、代码块、Mermaid 流程图和基础时序图。拖动正文与预览之间的分隔线可调整预览宽度。
+- 在右侧 Markdown 预览中选中文字后，按 Ctrl+C 或 Ctrl+Insert 复制渲染后的内容；Ctrl+A 全选预览文字，也可使用右键菜单。预览仍为只读。
 - 在 Windhawk 停用 Mod 后，编辑区恢复原版布局，隐藏的文档窗口恢复显示。
 
 ## 兼容性
@@ -124,6 +125,7 @@ public:
     void close();
     bool place(const RECT& bounds, UINT dpi);
     HWND window() const { return window_; }
+    HWND focusedContent() const { return displayed_ && content_ && GetFocus() == content_ ? content_ : nullptr; }
     bool displayed() const { return displayed_; }
     void setAppearance(Appearance appearance);
     void invalidate();
@@ -304,6 +306,9 @@ constexpr int kStatusId = 0xFB00;
 constexpr int kFileNameId = 0xFB05; // Notepad4 的隐藏文件名控件。
 constexpr UINT kFileNewWindowCommand = 40011; // Notepad4 的 IDM_FILE_NEWWINDOW。
 constexpr UINT kFileExitCommand = 40021; // Notepad4 的 IDM_FILE_EXIT，走原版保存提示。
+constexpr UINT kEditCopyCommand = 40303; // IDM_EDIT_COPY
+constexpr UINT kEditSelectAllCommand = 40310; // IDM_EDIT_SELECTALL
+constexpr UINT kToolbarCopyCommand = 40607; // IDT_EDIT_COPY
 constexpr UINT kFileOpenContainingFolderCommand = 40023; // Notepad4 的 IDM_FILE_OPEN_CONTAINING_FOLDER。
 constexpr int kStatusPartCount = 13;
 constexpr int kStatusSpacerPart = 6;
@@ -392,6 +397,7 @@ UINT g_taskbarCreated;
 std::atomic<bool> g_accepting;
 decltype(&CreateWindowExW) g_createWindowEx;
 decltype(&DestroyWindow) g_destroyWindow;
+decltype(&TranslateAcceleratorW) g_translateAccelerator;
 std::wstring g_imagePath;
 DWORD g_integrity;
 
@@ -1576,6 +1582,18 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wp, LPARAM lp, DWORD
                 UpdatePreviewMenu(*side);
                 break;
             case WM_COMMAND:
+                // 编辑菜单/工具栏命令只在预览获得焦点时改派，源码编辑器保持原行为。
+                if (const auto preview = side->preview.focusedContent()) {
+                    switch (LOWORD(wp)) {
+                        case kEditCopyCommand:
+                        case kToolbarCopyCommand:
+                            SendMessageW(preview, WM_COPY, 0, 0);
+                            return 0;
+                        case kEditSelectAllCommand:
+                            SendMessageW(preview, EM_SETSEL, 0, -1);
+                            return 0;
+                    }
+                }
                 if (LOWORD(wp) == kPreviewCommand && lp == 0) {
                     RefreshPreviewDocument(*side);
                     if (!side->markdown.empty()) {
@@ -1641,6 +1659,29 @@ HWND WINAPI CreateWindowExHook(DWORD exStyle, LPCWSTR className, LPCWSTR windowN
     return window;
 }
 
+int WINAPI TranslateAcceleratorHook(HWND window, HACCEL accelerators, LPMSG message) {
+    // Notepad4 在 DispatchMessage 前处理主窗口快捷键，可能因源码区未选中而禁用复制菜单。
+    // 在原版加速键处理前，仅将预览区的标准复制/全选快捷键交给 RichEdit。
+    if (g_accepting.load() && message && message->message == WM_KEYDOWN &&
+        (GetKeyState(VK_CONTROL) & 0x8000) &&
+        !(GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)) {
+        if (auto* side = static_cast<Sidebar*>(GetPropW(window, kStateProperty))) {
+            if (const auto preview = side->preview.focusedContent(); preview && message->hwnd == preview) {
+                switch (message->wParam) {
+                    case 'C':
+                    case VK_INSERT:
+                        SendMessageW(preview, WM_COPY, 0, 0);
+                        return 1;
+                    case 'A':
+                        SendMessageW(preview, EM_SETSEL, 0, -1);
+                        return 1;
+                }
+            }
+        }
+    }
+    return g_translateAccelerator(window, accelerators, message);
+}
+
 BOOL WINAPI DestroyWindowHook(HWND window) {
     if (g_accepting.load() && GetVisibility(window) == Visibility::Current &&
         GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId() && ForegroundOwner() == window) {
@@ -1668,7 +1709,8 @@ BOOL Wh_ModInit() {
     g_controlMessage = RegisterWindowMessageW(L"Windhawk.Notepad4EmbeddedSidebar.Control");
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (!g_controlMessage || !WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExHook, &g_createWindowEx) ||
-        !WindhawkUtils::SetFunctionHook(DestroyWindow, DestroyWindowHook, &g_destroyWindow)) {
+        !WindhawkUtils::SetFunctionHook(DestroyWindow, DestroyWindowHook, &g_destroyWindow) ||
+        !WindhawkUtils::SetFunctionHook(TranslateAcceleratorW, TranslateAcceleratorHook, &g_translateAccelerator)) {
         return FALSE;
     }
     g_accepting.store(true);
@@ -2485,7 +2527,39 @@ namespace sidebar {
 namespace {
 
 constexpr UINT_PTR previewSubclass = 1;
+constexpr UINT_PTR previewContentSubclass = 1;
 constexpr UINT sciGetLength = 2006;
+
+LRESULT CALLBACK previewContentProcedure(HWND window, UINT message, WPARAM wp, LPARAM lp,
+                                         UINT_PTR id, DWORD_PTR) {
+    if (message == WM_CONTEXTMENU) {
+        SetFocus(window);
+        CHARRANGE selection{};
+        SendMessageW(window, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+        if (const auto menu = CreatePopupMenu()) {
+            constexpr UINT copy = 1, selectAll = 2;
+            AppendMenuW(menu, MF_STRING | (selection.cpMin == selection.cpMax ? MF_GRAYED : MF_ENABLED),
+                        copy, L"复制(&C)\tCtrl+C");
+            AppendMenuW(menu, MF_STRING, selectAll, L"全选(&A)\tCtrl+A");
+            POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (lp == -1) {
+                RECT bounds{};
+                GetClientRect(window, &bounds);
+                point = {bounds.right / 2, bounds.bottom / 2};
+                ClientToScreen(window, &point);
+            }
+            const auto command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                                point.x, point.y, 0, window, nullptr);
+            DestroyMenu(menu);
+            if (command == copy) SendMessageW(window, WM_COPY, 0, 0);
+            else if (command == selectAll) SendMessageW(window, EM_SETSEL, 0, -1);
+            return 0;
+        }
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, previewContentProcedure, id);
+    }
+    return DefSubclassProc(window, message, wp, lp);
+}
 
 // Rich Edit 为旧渲染器生成的 EMF 建立内存存储，仅接受图元文件对象。
 class PictureStorage final : public IRichEditOleCallback {
@@ -2559,7 +2633,7 @@ bool MarkdownPreview::create(HWND host, int id, UINT readyMessage, WPARAM readyC
     auto* pictures = new (std::nothrow) PictureStorage;
     const bool attached = content_ && pictures && SendMessageW(content_, EM_SETOLECALLBACK, 0, reinterpret_cast<LPARAM>(pictures));
     if (pictures) pictures->Release();
-    if (!attached) {
+    if (!attached || !SetWindowSubclass(content_, previewContentProcedure, previewContentSubclass, 0)) {
         close();
         return false;
     }
