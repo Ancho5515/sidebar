@@ -2,7 +2,7 @@
 // @id              explorer-multipane
 // @name            资源管理器多窗格
 // @description     在 Windows 11 资源管理器的文件列表区域内嵌独立 Shell 文件视图
-// @version         0.3.5
+// @version         0.3.6
 // @author          Ancho
 // @github          https://github.com/Ancho5515/sidebar
 // @license         MIT
@@ -1603,6 +1603,14 @@ private:
             placePane(panes_[i], geometry_.cells[i + 1]);
         }
         if (geometry_.visible && !Interrupted()) {
+            // 分隔线居中绘制，尺寸变化后系统保留的旧像素可能仍在原来的中心位置。
+            // 控件全部就位后使可见分隔线的整个客户区失效，再统一绘制；不强制刷新文件列表。
+            if (xDivider_.window && !IsRectEmpty(&geometry_.xDivider)) {
+                InvalidateRect(xDivider_.window, nullptr, FALSE);
+            }
+            if (yDivider_.window && !IsRectEmpty(&geometry_.yDivider)) {
+                InvalidateRect(yDivider_.window, nullptr, FALSE);
+            }
             // 连续拖动时，控件就位后一起绘制新旧位置的待更新区域，避免图标残影。
             RedrawWindow(tab_, &fileArea_, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
         }

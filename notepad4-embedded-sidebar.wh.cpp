@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.13
+// @version         0.3.14
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -540,6 +540,10 @@ void ResizeChildren(Sidebar& side) {
                  SWP_NOZORDER | SWP_NOACTIVATE | (wide && client.bottom > header ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     SetWindowPos(side.grip, nullptr, width, 0, grip, client.bottom,
                  SWP_NOZORDER | SWP_NOACTIVATE | (wide ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    // 右边框随宽度移动，不能只绘制系统标记的新露出区域。
+    // 面板使用 WS_CLIPCHILDREN，只重绘自绘背景及边框，不使子控件失效。
+    InvalidateRect(side.panel, nullptr, FALSE);
+    if (wide && side.grip) InvalidateRect(side.grip, nullptr, FALSE);
 }
 
 void RequestNativeLayout(HWND host) {
@@ -2732,6 +2736,8 @@ void MarkdownPreview::resizeContent() {
     SetWindowPos(content_, nullptr, grip, 0, bounds.right - grip, bounds.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
     const int margin = MulDiv(12, dpi_, 96);
     SendMessageW(content_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(margin, margin));
+    // DPI 或尺寸改变时重绘预览窗自身的分隔条，不强制刷新 RichEdit 内容。
+    InvalidateRect(window_, nullptr, FALSE);
 }
 
 LRESULT CALLBACK MarkdownPreview::procedure(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
