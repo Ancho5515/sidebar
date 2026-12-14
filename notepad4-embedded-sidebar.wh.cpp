@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.17
+// @version         0.3.18
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -2707,7 +2707,9 @@ bool MarkdownPreview::create(HWND host, int id, UINT readyMessage, WPARAM readyC
     SendMessageW(content_, EM_SETUNDOLIMIT, 0, 0);
     SendMessageW(content_, EM_AUTOURLDETECT, FALSE, 0);
     SendMessageW(content_, EM_SETEVENTMASK, 0, SendMessageW(content_, EM_GETEVENTMASK, 0, 0) | ENM_LINK);
-    SendMessageW(content_, EM_SETEDITSTYLE, SES_NOFOCUSLINKNOTIFY, SES_NOFOCUSLINKNOTIFY);
+    // Windows SDK Richedit.h 定义 SES_NOFOCUSLINKNOTIFY 为 32；旧版 MinGW 头文件可能缺少该宏。
+    constexpr DWORD noFocusLinkNotify = 0x00000020;
+    SendMessageW(content_, EM_SETEDITSTYLE, noFocusLinkNotify, noFocusLinkNotify);
     SendMessageW(content_, EM_EXLIMITTEXT, 0, markdownByteLimit + 6000);
     applyTextColors();
     return true;
