@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.19
+// @version         0.3.21
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -24,6 +24,7 @@
 - 点击主窗口右上角的「×」可依次关闭当前标签组。遇到未保存的修改时，选择「取消」会停止本次批量关闭。
 - 拖动左栏右缘调整宽度，点击箭头收起或展开。左栏顶部的「完整路径」会让长路径自动换行。
 - 打开 `.md` 文件后，点击菜单栏最右侧的「Markdown 预览」。右栏会随未保存的正文更新，支持表格、代码块、Mermaid 流程图和基础时序图。拖动正文与预览之间的分隔线可调整预览宽度。
+- 表格单元格中可以混排中文、行内代码和 ⚠️、1️⃣ 等符号。
 - 在右侧 Markdown 预览中选中文字后，按 Ctrl+C 或 Ctrl+Insert 复制渲染后的内容；Ctrl+A 全选预览文字，也可使用右键菜单。预览仍为只读。
 - 按住 Ctrl 点击预览中的链接：文档内标题锚点滚动定位，文件或目录路径通过资源管理器定位（相对路径以当前 Markdown 文件目录为准），HTTP/HTTPS 网页及 mailto 邮件链接使用系统默认应用打开。普通点击仍可选择文字。
 - 在 Windhawk 停用 Mod 后，编辑区恢复原版布局，隐藏的文档窗口恢复显示。
@@ -255,7 +256,7 @@ private:
     void layout(ScrollAnchor anchor);
     int newButtonHeight() const { return lineStep_ + 2 * padY_; }
     int viewHeight() const;
-    void scrollTo(int position);
+    void scrollTo(int position, bool relayout = false);
     void reveal(const Row& row);
     void updateCloseButton();
     void hideCloseButton();
@@ -2121,7 +2122,7 @@ void TabList::layout(ScrollAnchor anchor) {
         const auto& row = rows_[found - tabs_.begin()];
         scroll = row.top + std::min(anchor.offset, std::max(0, row.height - 1));
     }
-    scrollTo(scroll);
+    scrollTo(scroll, true);
 }
 
 int TabList::viewHeight() const {
@@ -2130,35 +2131,45 @@ int TabList::viewHeight() const {
     return std::max(0, static_cast<int>(client.bottom) - newButtonHeight());
 }
 
-void TabList::scrollTo(int position) {
+void TabList::scrollTo(int position, bool relayout) {
     RECT client{};
     GetClientRect(window_, &client);
     const int buttonHeight = std::min(newButtonHeight(), static_cast<int>(client.bottom));
     const int height = client.bottom - buttonHeight;
+    const int previous = scroll_;
     scroll_ = std::clamp(position, 0, std::max(0, totalHeight_ - std::max(1, height)));
+    if (!relayout && previous == scroll_) return;
     SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
                     0, std::max(totalHeight_ - 1, 0), static_cast<UINT>(height), scroll_, 0};
     SetScrollInfo(window_, SB_VERT, &info, TRUE);
+    // 只滚动标签区域。先移开悬浮关闭按钮，底部的新建按钮保持原位。
+    const bool updateClose = closeKey_ && GetCapture() != closeButton_;
+    if (updateClose) hideCloseButton();
+    const int delta = previous - scroll_;
+    RECT area{0, 0, client.right, height};
+    const bool shifted = !relayout && !closeKey_ && std::abs(delta) < height &&
+        ScrollWindowEx(window_, 0, delta, &area, &area, nullptr, nullptr, SW_SCROLLCHILDREN | SW_INVALIDATE) != ERROR;
+    const auto [first, last] = std::minmax(previous, scroll_);
     auto placement = rows_.empty() ? nullptr : BeginDeferWindowPos(static_cast<int>(rows_.size()));
     for (const auto& row : rows_) {
         if (!placement) break;
         if (!row.button) continue;
+        // 仅重排穿过视口边缘的按钮。完整可见的行已随像素一起移动。
+        if (shifted && (row.top + row.height <= first || row.top >= last + height ||
+                        (row.top >= last && row.top + row.height <= first + height))) continue;
         // 将原生按钮限定在视口内，超长标签的剩余位置由像素滚动控制。
         const int top = std::clamp(row.top - scroll_, 0, height);
         const int bottom = std::clamp(row.top + row.height - scroll_, 0, height);
         placement = DeferWindowPos(placement, row.button, nullptr, 0, top, width_, bottom - top,
-                                   SWP_NOACTIVATE | SWP_NOZORDER);
+                                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
     }
     if (placement) EndDeferWindowPos(placement);
-    if (newButton_) {
+    if (newButton_ && relayout) {
         SetWindowPos(newButton_, nullptr, 0, std::min(totalHeight_, height), client.right, buttonHeight,
                      SWP_NOACTIVATE | SWP_NOZORDER);
     }
-    if (closeKey_ && GetCapture() != closeButton_) {
-        hideCloseButton();
-        updateCloseButton();
-    }
-    RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    if (updateClose) updateCloseButton();
+    if (!shifted) RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void TabList::reveal(const Row& row) {
@@ -2398,7 +2409,7 @@ LRESULT TabList::message(UINT message, WPARAM w, LPARAM l) {
         RECT client{};
         GetClientRect(window_, &client);
         if (client.right != width_) layout(scrollAnchor());
-        else scrollTo(scroll_);
+        else scrollTo(scroll_, true);
         return 0;
     }
     case WM_ERASEBKGND: return TRUE;
@@ -2846,6 +2857,8 @@ void MarkdownPreview::showResult() {
     displayedHeadings_.clear();
     std::string_view input(result->rendered.rtf);
     EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&input), 0, streamRtf};
+    // 在文档深处直接覆盖会让 RichEdit 反复排版到原位置。先在停止重绘期间清空，导入后只排版一次。
+    if (scroll.y > 0) SetWindowTextW(content_, L"");
     SendMessageW(content_, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
     if (stream.dwError) {
         showStatus(L"无法显示 Markdown 预览。");
@@ -2854,7 +2867,16 @@ void MarkdownPreview::showResult() {
         displayedHeadings_ = std::move(result->rendered.headings);
         // 导入 RTF 会重置 Msftedit 的缩放。按当前屏幕 DPI 重新应用后再恢复滚动位置。
         SendMessageW(content_, EM_SETZOOM, dpi_, GetDpiForSystem());
-        SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+        // 短文隐藏滚动条后仍可能读到旧范围。长文仅在目标位置尚未排版时补齐行数。
+        if (scroll.y > 0 && (GetWindowLongPtrW(content_, GWL_STYLE) & WS_VSCROLL)) {
+            SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE};
+            const auto bottom = [&] { return std::max(0L, info.nMax - static_cast<LONG>(info.nPage)); };
+            if (GetScrollInfo(content_, SB_VERT, &info) && scroll.y > bottom()) {
+                SendMessageW(content_, EM_GETLINECOUNT, 0, 0);
+                if (GetScrollInfo(content_, SB_VERT, &info)) scroll.y = std::min(scroll.y, bottom());
+            }
+            SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+        }
     }
     SendMessageW(content_, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(content_, nullptr, TRUE);
@@ -3704,7 +3726,8 @@ std::wstring headingId(std::wstring_view title) {
 
 struct Rtf {
     std::string out = "{\\rtf1\\ansi\\uc1\\deff0"
-                      "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}}{\\colortbl;";
+                      "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}"
+                      "{\\f2\\fcharset0\\cpg65001 Segoe UI Emoji;}}{\\colortbl;";
     std::vector<std::wstring> links;
     std::vector<std::wstring> headings;
     std::map<std::wstring, unsigned> usedHeadingIds;
@@ -3752,8 +3775,15 @@ struct Rtf {
             case L'\n': out += "\\line "; break;
             case L'\t': out += "\\tab "; break;
             case L'\r': break;
+            // RichEdit 导入 \u 形式的键帽组合符或变体选择符时可能吞掉前面的 \cell。
+            // 用 f2 单独转义这些字符的 UTF-8 字节。
+            case L'\u20e3': out += "{\\f2\\'e2\\'83\\'a3}"; break;
             default:
-                if (c >= 32 && c < 127) out += static_cast<char>(c);
+                if (c >= 0xfe00 && c <= 0xfe0f) {
+                    out += "{\\f2\\'ef\\'b8\\'8";
+                    out += "0123456789abcdef"[c - 0xfe00];
+                    out += '}';
+                } else if (c >= 32 && c < 127) out += static_cast<char>(c);
                 else if (c >= 127) codeUnit(c);
                 break;
             }

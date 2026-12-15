@@ -2,7 +2,7 @@
 // @id              explorer-multipane
 // @name            资源管理器多窗格
 // @description     在 Windows 11 资源管理器的文件列表区域内嵌独立 Shell 文件视图
-// @version         0.3.6
+// @version         0.3.7
 // @author          Ancho
 // @github          https://github.com/Ancho5515/sidebar
 // @license         MIT
@@ -1504,15 +1504,15 @@ private:
         if (oldIcons) DeleteObject(oldIcons);
     }
 
-    void PlaceControls(Pane& pane, const RECT& cell) {
-        const int width = cell.right - cell.left;
-        const int height = cell.bottom - cell.top;
+    void PlaceControls(Pane& pane, int width, bool widthOnly) {
         const int inset = Scale(4, dpi_);
         const int buttonHeight = Scale(25, dpi_);
         const int buttonWidth = Scale(26, dpi_);
         int x = inset;
         const auto place = [&](UINT command) {
-            Position(pane.buttons[command - kBack], {x, inset, x + buttonWidth, inset + buttonHeight});
+            if (!widthOnly || command == kGo) {
+                Position(pane.buttons[command - kBack], {x, inset, x + buttonWidth, inset + buttonHeight});
+            }
             x += buttonWidth;
         };
         for (UINT command : {kBack, kForward, kUp, kRefresh}) place(command);
@@ -1536,7 +1536,6 @@ private:
             right -= footerButtonWidth;
         }
         Position(pane.status, {2 * inset, 1, right - inset, footerHeight});
-        if (pane.browser) pane.browser->SetRect(nullptr, {0, PaneHeaderHeight(dpi_), width, height - footerHeight});
     }
 
     void Arrange() {
@@ -1551,9 +1550,13 @@ private:
         const int previousDpi = dpi_;
         UpdateAppearance(false);
         const auto next = CalculateGeometry(rect, dpi_, saved_);
-        const bool sameLayout = EqualRect(&fileArea, &fileArea_) && previousDpi == dpi_ &&
+        const bool sameBounds = EqualRect(&fileArea, &fileArea_) && previousDpi == dpi_;
+        const bool sameLayout = sameBounds &&
             std::equal(next.cells.begin(), next.cells.end(), geometry_.cells.begin(),
                        [](const RECT& a, const RECT& b) { return EqualRect(&a, &b); });
+        // 仅移动分隔线时保持现有层叠顺序，工具栏和固定按钮无需重复定位。
+        const bool dividerOnly = dragWindow_ && sameBounds && geometry_.visible && next.visible;
+        const bool resizeControls = !dividerOnly || next.cells[0].right != geometry_.cells[0].right;
         fileArea_ = fileArea;
         geometry_ = next;
         RECT primaryBounds{};
@@ -1568,13 +1571,13 @@ private:
             else {
                 OffsetRect(&area, fileArea.left, fileArea.top);
                 SetWindowPos(window, HWND_TOP, area.left, area.top, area.right - area.left, area.bottom - area.top,
-                             SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                             SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER | (dividerOnly ? SWP_NOZORDER : 0));
             }
         };
-        show(bar_.window, geometry_.bar);
+        if (!dividerOnly) show(bar_.window, geometry_.bar);
         show(xDivider_.window, geometry_.xDivider);
         show(yDivider_.window, geometry_.yDivider);
-        if (geometry_.visible) {
+        if (geometry_.visible && !dividerOnly) {
             const int inset = Scale(2, dpi_);
             const int width = Scale(31, dpi_);
             const int height = Scale(24, dpi_);
@@ -1596,7 +1599,10 @@ private:
             const LONG hostBottom = pane.IsPrimary() ? area.top + PaneHeaderHeight(dpi_) : bottom;
             show(pane.surface.window, {area.left, area.top, area.right, hostBottom});
             show(pane.footer.window, {area.left, bottom, area.right, area.bottom});
-            if (!Interrupted()) PlaceControls(pane, area);
+            if (Interrupted()) return;
+            const int width = area.right - area.left;
+            if (resizeControls) PlaceControls(pane, width, dividerOnly);
+            if (pane.browser) pane.browser->SetRect(nullptr, {0, PaneHeaderHeight(dpi_), width, bottom - area.top});
         };
         placePane(primaryPane_, geometry_.cells[0]);
         for (unsigned i = 0; i < count_ && !Interrupted(); ++i) {

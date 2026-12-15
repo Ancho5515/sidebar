@@ -2,7 +2,7 @@
 // @id              mpvnet-sidebar
 // @name            mpv.net 播放列表侧栏
 // @description     在 mpv.net 右侧内嵌可搜索的播放列表，F8 切换
-// @version         0.2.0
+// @version         0.2.1
 // @author          Ancho
 // @include         mpvnet.exe
 // @architecture    amd64
@@ -461,7 +461,41 @@ RECT Thumb() {
     return {r.right - D(6), y, r.right - D(3), y + height};
 }
 
-void Paint(HDC dc) {
+void SetHover(int hit) {
+    if (hover == hit) return;
+    auto dirty = Bounds(panel);
+    for (int i : {hover, hit}) {
+        if (i == -2) {
+            dirty.top = 0;
+            dirty.bottom = D(48);
+        } else if (i >= 0) {
+            dirty.top = Top() + (i - scroll) * Row();
+            dirty.bottom = dirty.top + Row();
+        } else continue;
+        InvalidateRect(panel, &dirty, FALSE);
+    }
+    hover = hit;
+}
+
+void ScrollTo(int next) {
+    next = std::clamp(next, 0, Limit());
+    if (next == scroll) return;
+    const int delta = std::exchange(scroll, next) - next;
+    // 仅平移列表里的完整行和裁切行。搜索栏保持原位，滚动条单独更新。
+    auto area = Bounds(panel);
+    area.top = Top();
+    area.right -= D(7);
+    if (std::abs(delta) >= Page() ||
+        ScrollWindowEx(panel, 0, delta * Row(), &area, &area, nullptr, nullptr, SW_INVALIDATE) == ERROR) {
+        Redraw();
+        return;
+    }
+    area.left = area.right;
+    area.right += D(7);
+    InvalidateRect(panel, &area, FALSE);
+}
+
+void Paint(HDC dc, HDC target = nullptr) {
     auto r = Bounds(panel);
     const int w = r.right, h = r.bottom;
     if (!w || !h) return;
@@ -517,6 +551,9 @@ void Paint(HDC dc) {
     };
     int gutter = D(13) + measure(std::to_wstring(data.rows.size()).c_str());
     for (int i = scroll, y = Top(); i < int(visible.size()) && y < h; ++i, y += Row()) {
+        // 双缓冲位图没有原窗口的更新区域。跳过最终不会复制到窗口的行。
+        RECT row{0, y, w - D(7), y + Row()};
+        if (target && !RectVisible(target, &row)) continue;
         int index = visible[i];
         auto& e = data.rows[index];
         bool playing = e.id == data.current, sel = e.id == selected;
@@ -702,7 +739,7 @@ LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         auto mem = CreateCompatibleDC(dc);
         auto bitmap = CreateCompatibleBitmap(dc,r.right,r.bottom);
         auto old = SelectObject(mem,bitmap);
-        Paint(mem);
+        Paint(mem,dc);
         BitBlt(dc,0,0,r.right,r.bottom,mem,0,0,SRCCOPY);
         SelectObject(mem,old);
         DeleteObject(bitmap);
@@ -774,27 +811,25 @@ LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (scrolling) {
             auto t = Thumb();
             int range = Bounds(h).bottom-D(4)-Top()-(t.bottom-t.top);
-            if (range > 0) scroll = std::clamp(MulDiv(y-Top()-thumbGrab,Limit(),range),0,Limit());
-            Redraw();
+            if (range > 0) ScrollTo(MulDiv(y-Top()-thumbGrab,Limit(),range));
         } else {
             int hit = Hit(x,y);
             if (hover != hit) {
-                hover = hit;
+                SetHover(hit);
                 TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,h,0};
                 TrackMouseEvent(&track);
-                Redraw();
             }
         }
         return 0;
     }
-    case WM_MOUSELEAVE: hover = -1; Redraw(); return 0;
-    case WM_MOUSEWHEEL:
+    case WM_MOUSELEAVE: SetHover(-1); return 0;
+    case WM_MOUSEWHEEL: {
         wheel += GET_WHEEL_DELTA_WPARAM(wp);
-        scroll = std::clamp(scroll-3*(wheel/WHEEL_DELTA),0,Limit());
+        SetHover(-1);
+        ScrollTo(scroll-3*(wheel/WHEEL_DELTA));
         wheel %= WHEEL_DELTA;
-        hover = -1;
-        Redraw();
         return 0;
+    }
     case WM_RBUTTONUP: Menu({x,y}); return 0;
     case WM_KEYDOWN:
         if (wp == VK_F8) { if (!(lp & (1L<<30))) Toggle(); return 0; }
