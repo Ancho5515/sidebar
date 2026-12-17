@@ -2,7 +2,7 @@
 // @id              mpvnet-sidebar
 // @name            mpv.net 播放列表侧栏
 // @description     在 mpv.net 右侧内嵌可搜索的播放列表，F8 切换
-// @version         0.2.1
+// @version         0.2.2
 // @author          Ancho
 // @include         mpvnet.exe
 // @architecture    amd64
@@ -15,7 +15,7 @@
 
 启用后启动 mpv.net。按 F8 展开或收起，拖动左边缘调宽。双击播放，Delete 只移除列表条目。
 在搜索框按 Esc 清空。点击加号或将文件、文件夹拖到侧栏添加。右键可复制路径、打开所在文件夹或清空列表。
-窗口模式下为侧栏额外留宽，全屏时自动隐藏。拖到侧栏的文件夹递归添加音视频，已播放条目右侧显示总时长。
+窗口模式下为侧栏额外留宽，全屏时自动隐藏。侧栏按扩展名只显示和添加音视频，拖入文件夹可递归添加。已播放条目右侧显示总时长。
 使用播放器进程内的 libmpv，无需设置 IPC 或安装脚本。
 */
 // ==/WindhawkModReadme==
@@ -143,8 +143,41 @@ bool Directory(const wstring& path) {
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+bool ReadOption(const char* key, string& value) {
+    char* text = nullptr;
+    if (mp::get(mp::client,key,mp::String,&text) < 0) return false;
+    value = text;
+    mp::release(text);
+    return true;
+}
+
+vector<wstring> mediaExtensions;
+
+void ReadMediaExtensions() {
+    for (auto key : {"video-exts", "audio-exts"}) {
+        string list;
+        if (!ReadOption(key, list)) continue;
+        for (size_t start = 0; start < list.size();) {
+            auto end = list.find(',', start);
+            if (end != start) mediaExtensions.push_back(L"." + Wide(list.substr(start, end-start).c_str()));
+            if (end == string::npos) break;
+            start = end + 1;
+        }
+    }
+}
+
+bool IsMedia(const wstring& path) {
+    auto end = path.find(L"://") == wstring::npos ? path.size() : path.find_first_of(L"?#");
+    if (end == wstring::npos) end = path.size();
+    auto dot = path.rfind(L'.', end);
+    if (dot == wstring::npos) return false;
+    for (const auto& ext : mediaExtensions)
+        if (ext.size() == end-dot && !_wcsnicmp(path.data()+dot, ext.c_str(), ext.size())) return true;
+    return false;
+}
+
 // Keep metadata for live playlist IDs only. Duplicate paths can have different histories.
-struct ItemInfo { bool directory; int seconds; };
+struct ItemInfo { bool directory, media; int seconds; };
 std::unordered_map<int64_t, ItemInfo> known;
 
 int Duration(int index, int64_t id, int previous) {
@@ -193,8 +226,8 @@ bool ReadPlaylist(Snapshot* out, int64_t wanted = -1, int* index = nullptr,
             if (out) {
                 auto path = Wide(filename);
                 auto old = known.find(id);
-                ItemInfo info = old == known.end() ? ItemInfo{Directory(path), 0} : old->second;
-                if (playing && !info.directory) info.seconds = Duration(i,id,info.seconds);
+                ItemInfo info = old == known.end() ? ItemInfo{Directory(path), IsMedia(path), 0} : old->second;
+                if (playing && info.media && !info.directory) info.seconds = Duration(i,id,info.seconds);
                 next.emplace(id, info);
                 if (info.directory) {
                     // A single opened file can auto-list sibling folders. Don't scan those.
@@ -203,6 +236,7 @@ bool ReadPlaylist(Snapshot* out, int64_t wanted = -1, int* index = nullptr,
                         folders->push_back({Add, id, std::move(path)});
                     continue;
                 }
+                if (!info.media) continue;
                 auto offset = path.find_last_of(L"\\/") + 1;
                 if (offset == path.size()) offset = 0;
                 out->rows.push_back({id, std::move(path), offset, info.seconds});
@@ -221,14 +255,6 @@ int Command(const char* cmd, const char* first = nullptr, const char* second = n
     int result = mp::command(mp::client, args);
     if (result < 0 && debug) Wh_Log(L"%S failed (%d)", cmd, result);
     return result;
-}
-
-bool ReadOption(const char* key, string& value) {
-    char* text = nullptr;
-    if (mp::get(mp::client,key,mp::String,&text) < 0) return false;
-    value = text;
-    mp::release(text);
-    return true;
 }
 
 // loadlist expands a directory immediately, even when another item is playing.
@@ -251,7 +277,7 @@ void Execute(const Request& r) {
     if (r.action == Add) {
         // mpv 0.41 uses append-play. The +play syntax requires 0.42.
         if (Directory(r.path)) LoadFolder(r.path);
-        else Command("loadfile", Utf8(r.path).c_str(), "append-play");
+        else if (IsMedia(r.path)) Command("loadfile", Utf8(r.path).c_str(), "append-play");
     } else if (r.action == Clear) {
         Command("stop");
     } else {
@@ -584,7 +610,14 @@ void AddFiles() {
     OPENFILENAMEW of{sizeof(of)};
     of.hwndOwner = frame;
     of.lpstrTitle = L"添加到播放列表";
-    of.lpstrFilter = L"所有文件\0*.*\0";
+    wstring filter = L"音视频文件";
+    filter.push_back(0);
+    for (const auto& ext : mediaExtensions) {
+        if (filter.back()) filter += L';';
+        filter += L"*" + ext;
+    }
+    filter.push_back(0);
+    of.lpstrFilter = filter.c_str();
     of.lpstrFile = buf.data();
     of.nMaxFile = DWORD(buf.size());
     of.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
@@ -1108,6 +1141,7 @@ DWORD WINAPI Worker(void*) {
         WaitForMultipleObjects(2,events,FALSE,INFINITE);
     }
     if (!stopping && frame) {
+        ReadMediaExtensions();
         settingsTarget = frame;
         videoHook = SetWindowSubclassFromAnyThread(video,VideoProc,0);
         frameHook = SetWindowSubclassFromAnyThread(frame,FrameProc,0);
