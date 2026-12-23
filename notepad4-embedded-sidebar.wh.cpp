@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.21
+// @version         0.3.22
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -18,6 +18,7 @@
 ## 使用
 
 - 点击标签切换文档。新打开的文件和新建的空白文档都追加到左栏末尾。
+- 打开「查找」或「替换」时，双击其他文件仍会合并到侧栏。对话框随原文档隐藏，切回时恢复并保留输入内容。
 - 双击文件标签，在资源管理器中打开文件所在目录并定位该文件。未保存的空白文档没有所在目录。
 - 点击左栏最后一个标签下方的「＋」，或双击标签下方的空白处，新建空白文档。标签排满时，「＋」固定在左栏底部。
 - 鼠标悬浮在标签上时，点击右侧「×」可关闭对应文档。关闭当前文档后，剩余窗口沿用当前的位置和大小。
@@ -379,6 +380,7 @@ struct Sidebar {
     Colors colors{};
     std::optional<RevealPlacement> revealPlacement;
     HWND* nextGroupClose{};
+    HWND parkedSearch{};
     UINT dpi{};
     DWORD activateAfterClose{};
     LPARAM layoutPass{};
@@ -793,17 +795,35 @@ std::wstring InstanceSuffix(const Document& document) {
     return document.instance > 1 ? L" [" + std::to_wstring(document.instance) + L"]" : std::wstring{};
 }
 
-bool CanPark(HWND host) {
+bool IsSearchDialog(HWND host, HWND window) {
+    // Notepad4 查找和替换共用查找输入框、下拉列表及搜索选项，避免依赖本地化标题。
+    if (GetWindow(window, GW_OWNER) != host) return false;
+    wchar_t name[24]{};
+    GetClassNameW(GetDlgItem(window, 100), name, ARRAYSIZE(name));
+    return std::wstring_view(name) == L"ComboBox" && GetDlgItem(window, 102) && GetDlgItem(window, 103) &&
+           GetDlgItem(window, 110) && GetDlgItem(window, 111);
+}
+
+bool CanPark(HWND host, HWND* search = nullptr) {
     if (!IsWindowEnabled(host)) return false;
+    struct Check { HWND host; HWND* search; } check{host, search};
     const auto thread = GetWindowThreadProcessId(host, nullptr);
     return EnumThreadWindows(thread, [](HWND window, LPARAM data) -> BOOL {
-        const auto host = reinterpret_cast<HWND>(data);
+        const auto [host, search] = *reinterpret_cast<Check*>(data);
         if (window == host || !IsWindowVisible(window) || GetAncestor(window, GA_ROOTOWNER) != host) return TRUE;
-        // Notepad4 原生的保存、查找和替换窗口都是对话框。
         wchar_t name[24]{};
         GetClassNameW(window, name, ARRAYSIZE(name));
-        return std::wstring_view(name) != L"#32770";
-    }, reinterpret_cast<LPARAM>(host));
+        if (std::wstring_view(name) != L"#32770") return TRUE;
+        if (!IsWindowEnabled(window) || !IsSearchDialog(host, window)) return FALSE;
+        if (search) *search = window;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&check));
+}
+
+void RestoreSearch(Sidebar& side) {
+    if (!side.parkedSearch || !IsWindowVisible(side.host)) return;
+    const auto dialog = std::exchange(side.parkedSearch, nullptr);
+    if (IsSearchDialog(side.host, dialog)) ShowWindow(dialog, SW_SHOWNOACTIVATE);
 }
 
 std::uint64_t ProcessCreationTime(DWORD pid) {
@@ -1040,12 +1060,18 @@ void RefreshWindowGroup(Sidebar& side, bool activateNext = false) {
         return;
     }
     side.revealPlacement.reset();
-    if (current && current != side.host && IsWindowVisible(current) && IsWindowVisible(side.host) && CanPark(side.host) &&
+    HWND search = nullptr;
+    if (current && current != side.host && IsWindowVisible(current) && IsWindowVisible(side.host) && CanPark(side.host, &search) &&
         SetVisibility(side.host, Visibility::Parked)) {
         side.parkedMinimized = IsIconic(side.host);
+        if (search) {
+            side.parkedSearch = search;
+            ShowWindow(search, SW_HIDE);
+        }
         ShowWindow(side.host, SW_HIDE);
         return;
     }
+    RestoreSearch(side);
     if (side.wide && IsWindowVisible(side.host) && !IsIconic(side.host)) RefreshTabs(side, members);
 }
 
@@ -1451,6 +1477,7 @@ void DestroySidebar(HWND host, bool restoreLayout) {
     if (restoreLayout && (visibility == Visibility::Parked || visibility == Visibility::OpeningDialog)) {
         ShowWindow(host, side->parkedMinimized ? SW_SHOWMINNOACTIVE : SW_SHOWNA);
     }
+    if (restoreLayout) RestoreSearch(*side);
 }
 
 LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wp, LPARAM lp, DWORD_PTR) {
