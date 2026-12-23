@@ -2,7 +2,7 @@
 // @id              mpvnet-sidebar
 // @name            mpv.net 播放列表侧栏
 // @description     在 mpv.net 右侧内嵌可搜索的播放列表，F8 切换
-// @version         0.2.2
+// @version         0.2.3
 // @author          Ancho
 // @include         mpvnet.exe
 // @architecture    amd64
@@ -889,6 +889,16 @@ LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 
+// libmpv requests the entire client on every parent WM_WINDOWPOSCHANGED,
+// even for a pure move. Let VideoProc clamp that async request before commit.
+decltype(&SetWindowPos) originalSetWindowPos;
+BOOL WINAPI SetWindowPosHook(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags) {
+    constexpr UINT asyncResize = SWP_ASYNCWINDOWPOS | SWP_NOSENDCHANGING;
+    if ((flags & (asyncResize | SWP_NOSIZE)) == asyncResize && inset && h == video && !stopping)
+        flags &= ~SWP_NOSENDCHANGING;
+    return originalSetWindowPos(h,after,x,y,cx,cy,flags);
+}
+
 // Video and frame belong to different threads. Never synchronously resize
 // the video from the UI thread. mpv can also resize its own child later.
 LRESULT CALLBACK VideoProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, DWORD_PTR) {
@@ -1064,7 +1074,9 @@ bool Install(HMODULE lib) {
 #undef API
     return SetFunctionHook(initialize,InitHook,&initialize) &&
            SetFunctionHook(waitEvent,WaitHook,&waitEvent) &&
-           SetFunctionHook(get,GetHook,&get) && Wh_ApplyHookOperations();
+           SetFunctionHook(get,GetHook,&get) &&
+           SetFunctionHook(SetWindowPos,SetWindowPosHook,&originalSetWindowPos) &&
+           Wh_ApplyHookOperations();
 }
 
 bool frameHook, videoHook;
