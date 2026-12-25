@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.22
+// @version         0.3.23
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -195,11 +195,15 @@ struct Tab {
     bool operator==(const Tab&) const = default;
 };
 
-struct TextSpan { std::size_t start, length; };
+struct TextSpan {
+    std::size_t start, length;
+    bool operator==(const TextSpan&) const = default;
+};
 
 struct TabLabel {
     std::wstring name, directory;
     std::vector<TextSpan> differences;
+    bool operator==(const TabLabel&) const = default;
 };
 
 std::vector<TabLabel> tabLabels(std::span<const Tab> tabs);
@@ -254,7 +258,7 @@ private:
     void activate(int index, LPARAM click = 0) const;
     bool continueTabClick(LPARAM click) const;
     ScrollAnchor scrollAnchor() const;
-    void layout(ScrollAnchor anchor);
+    void layout(ScrollAnchor anchor, bool reuseRows = false);
     int newButtonHeight() const { return lineStep_ + 2 * padY_; }
     int viewHeight() const;
     void scrollTo(int position, bool relayout = false);
@@ -2059,6 +2063,7 @@ void TabList::update(std::vector<Tab> tabs, std::uint64_t active) {
         const auto anchor = scrollAnchor();
         if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
         auto labels = tabLabels(tabs);
+        bool reuseRows = rows_.size() == tabs.size();
         while (rows_.size() > tabs.size()) {
             if (const auto button = rows_.back().button) {
                 if (tooltip_) {
@@ -2074,6 +2079,7 @@ void TabList::update(std::vector<Tab> tabs, std::uint64_t active) {
             auto& row = rows_[i];
             const auto& label = tabs[i].label.empty() ? tabs[i].title : tabs[i].label;
             if (!row.button) {
+                reuseRows = false;
                 row.button = CreateWindowExW(0, WC_BUTTONW, label.c_str(),
                     WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | BS_OWNERDRAW | BS_NOTIFY, 0, 0, 0, 0, window_,
                     reinterpret_cast<HMENU>(i + 1), nullptr, nullptr);
@@ -2088,10 +2094,15 @@ void TabList::update(std::vector<Tab> tabs, std::uint64_t active) {
             } else if (tabs_[i] != tabs[i]) {
                 SetWindowTextW(row.button, label.c_str());
             }
-            row.label = std::move(labels[i]);
+            // 同名文件增删时，其他行的路径差异标记也可能变化。
+            if (row.label != labels[i]) {
+                row.label = std::move(labels[i]);
+                row.name.Reset();
+                row.directory.Reset();
+            }
         }
         tabs_ = std::move(tabs);
-        layout(anchor);
+        layout(anchor, reuseRows);
     }
     const bool selectionChanged = active_ != active;
     active_ = active;
@@ -2103,7 +2114,7 @@ void TabList::update(std::vector<Tab> tabs, std::uint64_t active) {
         const auto next = selected ? style | WS_TABSTOP : style & ~static_cast<LONG_PTR>(WS_TABSTOP);
         if (next != style) SetWindowLongPtrW(button, GWL_STYLE, next);
         if (selected && selectionChanged) reveal(rows_[i]);
-        if (changed || next != style) InvalidateRect(button, nullptr, FALSE);
+        if (next != style) InvalidateRect(button, nullptr, FALSE);
     }
 }
 
@@ -2113,10 +2124,11 @@ TabList::ScrollAnchor TabList::scrollAnchor() const {
     return {tabs_[row - rows_.begin()].key, scroll_ - row->top};
 }
 
-void TabList::layout(ScrollAnchor anchor) {
+void TabList::layout(ScrollAnchor anchor, bool reuseRows) {
     if (!window_ || !format_) return;
     RECT client{};
     GetClientRect(window_, &client);
+    reuseRows = reuseRows && width_ == client.right;
     width_ = client.right;
     if (width_ <= 0) return;
     const int closeSpace = closeButton_ ? lineStep_ + gap_ : 0;
@@ -2125,8 +2137,14 @@ void TabList::layout(ScrollAnchor anchor) {
         DWRITE_TEXT_METRICS metrics{};
         return layout && SUCCEEDED(layout->GetMetrics(&metrics)) ? static_cast<int>(std::ceil(metrics.height)) : 0;
     };
+    bool reposition = !reuseRows;
     totalHeight_ = 0;
     for (auto& row : rows_) {
+        row.top = totalHeight_;
+        if (reuseRows && row.name && (row.label.directory.empty() || row.directory)) {
+            totalHeight_ += row.height;
+            continue;
+        }
         row.name = createTabLayout(*writer_.Get(), *format_.Get(), row.label.name, available);
         if (row.name) {
             row.name->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, {0, static_cast<UINT32>(row.label.name.size())});
@@ -2137,10 +2155,12 @@ void TabList::layout(ScrollAnchor anchor) {
                 row.directory->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, {static_cast<UINT32>(range.start), static_cast<UINT32>(range.length)});
             }
         }
-        row.top = totalHeight_;
+        const int oldHeight = row.height;
         row.nameHeight = std::max(lineStep_, height(row.name.Get()));
         row.height = row.nameHeight + 2 * padY_ + 1;
         if (row.directory) row.height += gap_ + height(row.directory.Get());
+        if (row.height != oldHeight) reposition = true;
+        if (!reposition && row.button) InvalidateRect(row.button, nullptr, FALSE);
         totalHeight_ += row.height;
     }
     int scroll = scroll_;
@@ -2149,7 +2169,9 @@ void TabList::layout(ScrollAnchor anchor) {
         const auto& row = rows_[found - tabs_.begin()];
         scroll = row.top + std::min(anchor.offset, std::max(0, row.height - 1));
     }
-    scrollTo(scroll, true);
+    if (reposition || scroll != scroll_ || closeKey_) {
+        scrollTo(scroll, true);
+    }
 }
 
 int TabList::viewHeight() const {

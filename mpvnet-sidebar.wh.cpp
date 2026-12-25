@@ -2,7 +2,7 @@
 // @id              mpvnet-sidebar
 // @name            mpv.net 播放列表侧栏
 // @description     在 mpv.net 右侧内嵌可搜索的播放列表，F8 切换
-// @version         0.2.3
+// @version         0.2.4
 // @author          Ancho
 // @include         mpvnet.exe
 // @architecture    amd64
@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <utility>
@@ -137,8 +138,11 @@ void Queue(Action action, int64_t id = -1, wstring path = {}) {
     mp::wake(mp::client);
 }
 
-bool Directory(const wstring& path) {
-    if (path.empty() || path.find(L"://") != wstring::npos) return false;
+bool IsLocalPath(const wstring& path) {
+    return !path.empty() && path.find(L"://") == wstring::npos;
+}
+
+bool LocalDirectory(const wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
 }
@@ -167,7 +171,7 @@ void ReadMediaExtensions() {
 }
 
 bool IsMedia(const wstring& path) {
-    auto end = path.find(L"://") == wstring::npos ? path.size() : path.find_first_of(L"?#");
+    auto end = IsLocalPath(path) ? path.size() : path.find_first_of(L"?#");
     if (end == wstring::npos) end = path.size();
     auto dot = path.rfind(L'.', end);
     if (dot == wstring::npos) return false;
@@ -200,6 +204,14 @@ bool ReadPlaylist(Snapshot* out, int64_t wanted = -1, int* index = nullptr,
     bool valid = root.format == Array && root.list;
     if (valid) {
         std::unordered_map<int64_t, ItemInfo> next;
+        // 键借用本次快照中的 UTF-8 字符串，在 freeNode 前释放。时长仍按条目 ID 保存。
+        std::unordered_map<std::string_view, bool> directories;
+        const auto isDirectory = [&](const char* key, const wstring& path) {
+            if (!IsLocalPath(path)) return false;
+            auto [entry, inserted] = directories.try_emplace(key);
+            if (inserted) entry->second = LocalDirectory(path);
+            return entry->second;
+        };
         if (out) {
             out->rows.reserve(root.list->num);
             next.reserve(root.list->num);
@@ -226,13 +238,14 @@ bool ReadPlaylist(Snapshot* out, int64_t wanted = -1, int* index = nullptr,
             if (out) {
                 auto path = Wide(filename);
                 auto old = known.find(id);
-                ItemInfo info = old == known.end() ? ItemInfo{Directory(path), IsMedia(path), 0} : old->second;
+                ItemInfo info = old == known.end() ? ItemInfo{isDirectory(filename, path), IsMedia(path), 0}
+                                                   : old->second;
                 if (playing && info.media && !info.directory) info.seconds = Duration(i,id,info.seconds);
                 next.emplace(id, info);
                 if (info.directory) {
                     // A single opened file can auto-list sibling folders. Don't scan those.
                     if (folders && old == known.end() && !current && !playing &&
-                        (!source || Directory(Wide(source))))
+                        (!source || isDirectory(source, Wide(source))))
                         folders->push_back({Add, id, std::move(path)});
                     continue;
                 }
@@ -276,7 +289,7 @@ bool LoadFolder(const wstring& path, int index = -1) {
 void Execute(const Request& r) {
     if (r.action == Add) {
         // mpv 0.41 uses append-play. The +play syntax requires 0.42.
-        if (Directory(r.path)) LoadFolder(r.path);
+        if (IsLocalPath(r.path) && LocalDirectory(r.path)) LoadFolder(r.path);
         else if (IsMedia(r.path)) Command("loadfile", Utf8(r.path).c_str(), "append-play");
     } else if (r.action == Clear) {
         Command("stop");

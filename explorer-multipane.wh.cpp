@@ -2,7 +2,7 @@
 // @id              explorer-multipane
 // @name            资源管理器多窗格
 // @description     在 Windows 11 资源管理器的文件列表区域内嵌独立 Shell 文件视图
-// @version         0.3.7
+// @version         0.3.8
 // @author          Ancho
 // @github          https://github.com/Ancho5515/sidebar
 // @license         MIT
@@ -1508,10 +1508,13 @@ private:
         const int inset = Scale(4, dpi_);
         const int buttonHeight = Scale(25, dpi_);
         const int buttonWidth = Scale(26, dpi_);
+        // 横向拖动时先移动“转到”按钮，由 Arrange 在本帧统一重绘。
         int x = inset;
         const auto place = [&](UINT command) {
             if (!widthOnly || command == kGo) {
-                Position(pane.buttons[command - kBack], {x, inset, x + buttonWidth, inset + buttonHeight});
+                HWND button = pane.buttons[command - kBack];
+                Position(button, {x, inset, x + buttonWidth, inset + buttonHeight}, widthOnly ? SWP_NOREDRAW : 0);
+                if (widthOnly) InvalidateRect(button, nullptr, FALSE);
             }
             x += buttonWidth;
         };
@@ -1527,15 +1530,17 @@ private:
         InvalidateRect(pane.surface.window, nullptr, FALSE);
 
         const int footerHeight = PaneFooterHeight(dpi_);
+        // 状态栏一次绘制全部新位置，避免逐个搬移旧像素，也让长文本重新计算省略号。
         const int footerButtonWidth = Scale(25, dpi_);
         int right = width - inset;
         for (UINT command : {kChangeView, kPaste, kCopy, kCut, kOpenInPrimary}) {
             HWND button = pane.buttons[command - kBack];
             if (!button) continue;
-            Position(button, {right - footerButtonWidth, 1, right, footerHeight - 1});
+            Position(button, {right - footerButtonWidth, 1, right, footerHeight - 1}, SWP_NOREDRAW);
             right -= footerButtonWidth;
         }
-        Position(pane.status, {2 * inset, 1, right - inset, footerHeight});
+        Position(pane.status, {2 * inset, 1, right - inset, footerHeight}, SWP_NOREDRAW);
+        RedrawWindow(pane.footer.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 
     void Arrange() {
